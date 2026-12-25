@@ -1,0 +1,274 @@
+import clever_postgres.*
+
+// End-to-end integration test suite for clever-postgres against a live PostgreSQL server.
+// Default connection URL:
+//   postgres://pgtest:s3cr3t_scram!@127.0.0.1:55432/pgtestdb?sslmode=disable
+
+private fun fail(out: &mut Out, msg: &String): U64 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u64
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String): U64 {
+  // 0. Verify RFC 7677 Section 3 SCRAM-SHA-256 4096-iteration vector at native speed
+  if (!verifyRfc7677ScramVector()) {
+    return fail(out, "RFC 7677 SCRAM-SHA-256 4096-iter test vector failed")
+  }
+  pass(out, "RFC 7677 SCRAM-SHA-256 4096-iter vector")
+
+  // 1. Connect via SCRAM-SHA-256 and ping
+  val connRes = pgConnectUrl(net, rng, url)
+  var client = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> return fail(out, "pgConnectUrl failed: ${connRes.error.format()}")
+  }
+  val sv = client.serverParam("server_version") ?: "unknown"
+  pass(out, "Connected via SCRAM-SHA-256 (PostgreSQL $sv)")
+
+  val pingRes = client.ping(net)
+  val pingOk = when (pingRes) {
+    is Ok -> pingRes.value
+    is Err -> { client.close(net); return fail(out, "ping failed: ${pingRes.error.format()}") }
+  }
+  if (!pingOk) { client.close(net); return fail(out, "ping returned false") }
+  pass(out, "ping() == true")
+
+  // 2. DDL via batchExecute (Simple Query protocol)
+  val ddl = "DROP TABLE IF EXISTS clever_pg_items; CREATE TABLE clever_pg_items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, big BIGINT NOT NULL, price DOUBLE PRECISION NOT NULL, active BOOLEAN NOT NULL, payload BYTEA, meta JSONB, note TEXT);"
+  val ddlRes = client.batchExecute(net, ddl)
+  when (ddlRes) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "batchExecute DDL failed: ${ddlRes.error.format()}") }
+  }
+  pass(out, "batchExecute DDL (CREATE TABLE)")
+
+  // 3. Extended parameterized INSERT with \$1..\$8 (all core types + BYTEA + JSONB + NULL)
+  var insParams = Buf<PgValue>()
+  insParams.push(PgValue.Int4(1i32))
+  insParams.push(PgValue.Text("Demo Widget"))
+  insParams.push(PgValue.Int8(9000000000000i64))
+  insParams.push(PgValue.Float8(19.5))
+  insParams.push(PgValue.Bool(true))
+  insParams.push(PgValue.Bytea(b"\x00\xde\xad\xbe\xef\xff"))
+  insParams.push(PgValue.Jsonb("{\"tier\":3,\"rare\":true}"))
+  insParams.push(PgValue.Null)
+
+  val insRes = client.execute(
+    net,
+    "INSERT INTO clever_pg_items (id, title, big, price, active, payload, meta, note) VALUES (\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8)",
+    insParams
+  )
+  val insCount = when (insRes) {
+    is Ok -> insRes.value
+    is Err -> { client.close(net); return fail(out, "parameterized INSERT failed: ${insRes.error.format()}") }
+  }
+  if (insCount != 1u64) { client.close(net); return fail(out, "expected 1 inserted row, got $insCount") }
+  pass(out, "Parameterized extended INSERT (rowsAffected=1)")
+
+  // 4. queryOne + typed column getters by name & index
+  var q1Params = Buf<PgValue>()
+  q1Params.push(PgValue.Int4(1i32))
+  val rowRes = client.queryOne(
+    net,
+    "SELECT id, title, big, price, active, payload, meta, note FROM clever_pg_items WHERE id = \$1",
+    q1Params
+  )
+  val row = when (rowRes) {
+    is Ok -> rowRes.value.share()
+    is Err -> { client.close(net); return fail(out, "queryOne failed: ${rowRes.error.format()}") }
+  }
+  val rId = row.getI32ByName("id")
+  val rTitle = row.getStrByName("title")
+  val rBig = row.getI64ByName("big")
+  val rPrice = row.getF64ByName("price")
+  val rActive = row.getBoolByName("active")
+  val rPayload = row.getBytesByName("payload")
+  val rNote = row.getStrOptByName("note")
+
+  val idOk = when (rId) { is Ok -> rId.value == 1i32; is Err -> false }
+  val titleOk = when (rTitle) { is Ok -> rTitle.value == "Demo Widget"; is Err -> false }
+  val bigOk = when (rBig) { is Ok -> rBig.value == 9000000000000i64; is Err -> false }
+  val priceOk = when (rPrice) { is Ok -> rPrice.value == 19.5; is Err -> false }
+  val activeOk = when (rActive) { is Ok -> rActive.value; is Err -> false }
+  val payloadOk = when (rPayload) { is Ok -> rPayload.value == b"\x00\xde\xad\xbe\xef\xff"; is Err -> false }
+  val noteOk = when (rNote) { is Ok -> { val v = rNote.value.share(); v == null }; is Err -> false }
+
+  if (!idOk || !titleOk || !bigOk || !priceOk || !activeOk || !payloadOk || !noteOk) {
+    client.close(net)
+    return fail(out, "typed column decode mismatch on queryOne")
+  }
+  pass(out, "queryOne + typed decoders (int4/text/int8/float8/bool/bytea/null)")
+
+  // 5. queryOpt returning null on 0 rows
+  var qMiss = Buf<PgValue>()
+  qMiss.push(PgValue.Int4(999i32))
+  val optRes = client.queryOpt(net, "SELECT id FROM clever_pg_items WHERE id = \$1", qMiss)
+  val optOk = when (optRes) {
+    is Ok -> { val v = optRes.value.share(); v == null }
+    is Err -> false
+  }
+  if (!optOk) { client.close(net); return fail(out, "queryOpt did not return null for 0 rows") }
+  pass(out, "queryOpt returns null on 0 rows")
+
+  // 6. Named prepared statement: prepare -> queryPrepared (2x) -> closeStatement
+  val prepRes = client.prepare(net, "SELECT title, big FROM clever_pg_items WHERE id = \$1")
+  val stmt = when (prepRes) {
+    is Ok -> prepRes.value.share()
+    is Err -> { client.close(net); return fail(out, "prepare failed: ${prepRes.error.format()}") }
+  }
+  for (iter in 0u64 until 2u64) {
+    val pr = client.queryPrepared(net, stmt, q1Params)
+    val rows = when (pr) {
+      is Ok -> pr.value.share()
+      is Err -> { client.close(net); return fail(out, "queryPrepared failed: ${pr.error.format()}") }
+    }
+    if (rows.len != 1u64) { client.close(net); return fail(out, "queryPrepared expected 1 row") }
+    val t = rows[0u64].getStr(0u64)
+    val okT = when (t) { is Ok -> t.value == "Demo Widget"; is Err -> false }
+    if (!okT) { client.close(net); return fail(out, "queryPrepared wrong title") }
+  }
+  val closeStmtRes = client.closeStatement(net, stmt)
+  when (closeStmtRes) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "closeStatement failed: ${closeStmtRes.error.format()}") }
+  }
+  pass(out, "prepare + queryPrepared (2x) + closeStatement")
+
+  // 7. Transactions + Savepoints (commit kept row, rollback savepoint row)
+  val bRes = client.begin(net)
+  when (bRes) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "begin failed") }
+  }
+  if (!client.inTransaction()) { client.close(net); return fail(out, "inTransaction() false after BEGIN") }
+
+  var p2 = Buf<PgValue>()
+  p2.push(PgValue.Int4(2i32)); p2.push(PgValue.Text("Committed"))
+  p2.push(PgValue.Int8(20i64)); p2.push(PgValue.Float8(2.0)); p2.push(PgValue.Bool(true))
+  val tx2 = client.execute(net, "INSERT INTO clever_pg_items (id, title, big, price, active) VALUES (\$1,\$2,\$3,\$4,\$5)", p2)
+  when (tx2) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "tx insert 2 failed") }
+  }
+
+  val spRes = client.savepoint(net, "sp_one")
+  when (spRes) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "savepoint failed") }
+  }
+
+  var p3 = Buf<PgValue>()
+  p3.push(PgValue.Int4(3i32)); p3.push(PgValue.Text("RolledBackSp"))
+  p3.push(PgValue.Int8(30i64)); p3.push(PgValue.Float8(3.0)); p3.push(PgValue.Bool(false))
+  val tx3 = client.execute(net, "INSERT INTO clever_pg_items (id, title, big, price, active) VALUES (\$1,\$2,\$3,\$4,\$5)", p3)
+  when (tx3) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "tx insert 3 failed") }
+  }
+
+  val rbSp = client.rollbackToSavepoint(net, "sp_one")
+  when (rbSp) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "rollbackToSavepoint failed") }
+  }
+  val cmt = client.commit(net)
+  when (cmt) {
+    is Ok -> {}
+    is Err -> { client.close(net); return fail(out, "commit failed") }
+  }
+
+  val emptyP = Buf<PgValue>()
+  val cr = client.queryOne(net, "SELECT COUNT(*) FROM clever_pg_items", emptyP)
+  val cntRow = when (cr) {
+    is Ok -> cr.value.share()
+    is Err -> { client.close(net); return fail(out, "count query failed") }
+  }
+  val cntVal = cntRow.getI64(0u64)
+  val cntOk = when (cntVal) { is Ok -> cntVal.value == 2i64; is Err -> false }
+  if (!cntOk) { client.close(net); return fail(out, "expected 2 rows after savepoint rollback + commit") }
+  pass(out, "Transaction + Savepoint + RollbackToSavepoint + Commit")
+
+  // 8. Error handling & connection recovery (unique violation 23505 + subsequent valid query)
+  val dupRes = client.execute(
+    net,
+    "INSERT INTO clever_pg_items (id, title, big, price, active) VALUES (\$1,\$2,\$3,\$4,\$5)",
+    p2
+  )
+  val dupOk = when (dupRes) {
+    is Ok -> false
+    is Err -> dupRes.error.kind == PgErrorKind.Db && dupRes.error.sqlState() == "23505"
+  }
+  if (!dupOk) { client.close(net); return fail(out, "expected SQLSTATE 23505 on duplicate key") }
+
+  val afterErrRes = client.queryOne(net, "SELECT 42 AS answer", emptyP)
+  val afterErrOk = when (afterErrRes) {
+    is Ok -> {
+      val v = afterErrRes.value.getI32ByName("answer")
+      when (v) { is Ok -> v.value == 42i32; is Err -> false }
+    }
+    is Err -> false
+  }
+  if (!afterErrOk) { client.close(net); return fail(out, "connection failed to recover after ErrorResponse") }
+  pass(out, "SQLSTATE 23505 capture + clean post-error recovery")
+
+  client.close(net)
+
+  // 9. PgPool: acquire, release, warm reuse, dirty-transaction auto-rollback, closeAll
+  val poolRes = pgPoolFromUrl(url, 4u64)
+  var pool = when (poolRes) {
+    is Ok -> poolRes.value.share()
+    is Err -> return fail(out, "pgPoolFromUrl failed: ${poolRes.error.format()}")
+  }
+  val c1Res = pool.acquire(net, rng)
+  var c1 = when (c1Res) {
+    is Ok -> c1Res.value.share()
+    is Err -> return fail(out, "pool.acquire #1 failed: ${c1Res.error.format()}")
+  }
+  val pid1 = c1.pid
+  // Leave a transaction open on purpose to test pool auto-rollback on release
+  val pb = c1.begin(net)
+  when (pb) {
+    is Ok -> {}
+    is Err -> { pool.release(net, c1); pool.closeAll(net); return fail(out, "pool tx begin failed") }
+  }
+  pool.release(net, c1)
+  if (pool.idleCount() != 1u64 || pool.activeCount() != 0u64) {
+    pool.closeAll(net)
+    return fail(out, "pool counts wrong after release")
+  }
+
+  val c2Res = pool.acquire(net, rng)
+  var c2 = when (c2Res) {
+    is Ok -> c2Res.value.share()
+    is Err -> { pool.closeAll(net); return fail(out, "pool.acquire #2 failed: ${c2Res.error.format()}") }
+  }
+  val reusedSameBackend = c2.pid == pid1 && !c2.inTransaction()
+  val pr2 = c2.ping(net)
+  val p2Ok = when (pr2) { is Ok -> pr2.value; is Err -> false }
+  pool.release(net, c2)
+  pool.closeAll(net)
+
+  if (!reusedSameBackend || !p2Ok) {
+    return fail(out, "pool did not reuse warm rolled-back connection")
+  }
+  pass(out, "PgPool acquire/release + warm reuse (same PID) + dirty-tx auto-rollback")
+
+  out.write(b"ALL POSTGRESQL INTEGRATION TESTS PASSED!\n")
+  0u64
+}
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  val url = "postgres://pgtest:s3cr3t_scram!@127.0.0.1:55432/pgtestdb?sslmode=disable"
+  runSuite(net, rng, out, url)
+}

@@ -1,0 +1,463 @@
+package clever_postgres
+
+import std.strings.{fromUtf8Lossy, parseF32, parseF64, parseI64, stringBuilder}
+
+// PostgreSQL built-in type OIDs, PgValue codecs, and typed PgRow getters.
+
+const OID_UNSPECIFIED: U32 = 0u32
+const OID_BOOL: U32 = 16u32
+const OID_BYTEA: U32 = 17u32
+const OID_CHAR: U32 = 18u32
+const OID_NAME: U32 = 19u32
+const OID_INT8: U32 = 20u32
+const OID_INT2: U32 = 21u32
+const OID_INT4: U32 = 23u32
+const OID_TEXT: U32 = 25u32
+const OID_OID: U32 = 26u32
+const OID_JSON: U32 = 114u32
+const OID_FLOAT4: U32 = 700u32
+const OID_FLOAT8: U32 = 701u32
+const OID_BPCHAR: U32 = 1042u32
+const OID_VARCHAR: U32 = 1043u32
+const OID_DATE: U32 = 1082u32
+const OID_TIME: U32 = 1083u32
+const OID_TIMESTAMP: U32 = 1114u32
+const OID_TIMESTAMPTZ: U32 = 1184u32
+const OID_NUMERIC: U32 = 1700u32
+const OID_UUID: U32 = 2950u32
+const OID_JSONB: U32 = 3802u32
+
+// ---- Bytea hex codec (\x...) --------------------------------------------------------------
+
+fun encodeByteaHex(b: &Bytes): Bytes {
+  val hex = b"0123456789abcdef"
+  var out = Bytes.withCapacity(2u64 + b.len * 2u64)
+  out.push(92u8)  // '\'
+  out.push(120u8) // 'x'
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    out.push(hex[(c >> 4).toU64()])
+    out.push(hex[(c & 0x0fu8).toU64()])
+  }
+  out
+}
+
+private fun hexNibble(c: U8): U8 {
+  if (c >= 48u8 && c <= 57u8) { return c - 48u8 }
+  if (c >= 65u8 && c <= 70u8) { return c - 55u8 }
+  if (c >= 97u8 && c <= 102u8) { return c - 87u8 }
+  255u8
+}
+
+// Decode PostgreSQL bytea text output (hex format "\x..." or legacy escape format).
+fun decodeByteaText(b: &Bytes): Result<Bytes, String> {
+  if (b.len >= 2u64 && b[0u64] == 92u8 && b[1u64] == 120u8) {
+    val rem = b.len - 2u64
+    if (rem % 2u64 != 0u64) { return Err("odd number of hex digits in bytea") }
+    var out = Bytes.withCapacity(rem / 2u64)
+    var i = 2u64
+    while (i + 1u64 < b.len) decreases (b.len - i) {
+      val hi = hexNibble(b[i])
+      val lo = hexNibble(b[i + 1u64])
+      if (hi == 255u8 || lo == 255u8) { return Err("invalid hex digit in bytea") }
+      out.push((hi << 4) | lo)
+      i = i + 2u64
+    }
+    return Ok(out)
+  }
+  // Legacy escape format: \\ -> \, \ooo -> octal byte
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == 92u8 && i + 1u64 < b.len) {
+      if (b[i + 1u64] == 92u8) {
+        out.push(92u8)
+        i = i + 2u64
+      } else if (i + 3u64 < b.len) {
+        val d0 = b[i + 1u64]
+        val d1 = b[i + 2u64]
+        val d2 = b[i + 3u64]
+        if (d0 >= 48u8 && d0 <= 55u8 && d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8) {
+          val v = ((d0 - 48u8) << 6) | ((d1 - 48u8) << 3) | (d2 - 48u8)
+          out.push(v)
+          i = i + 4u64
+        } else {
+          out.push(b[i])
+          i = i + 1u64
+        }
+      } else {
+        out.push(b[i])
+        i = i + 1u64
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  Ok(out)
+}
+
+// ---- PgValue parameter & cell value -------------------------------------------------------
+
+enum PgValue {
+  Null,
+  Bool(val v: Bool),
+  Int2(val v: I16),
+  Int4(val v: I32),
+  Int8(val v: I64),
+  Float4(val v: F32),
+  Float8(val v: F64),
+  Text(val v: String),
+  Bytea(val v: Bytes),
+  Json(val v: String),
+  Jsonb(val v: String),
+  Uuid(val v: String),
+  Timestamp(val v: String),
+  Timestamptz(val v: String),
+  Raw(val oid: U32, val bytes: Bytes)
+}
+
+impl Eq for PgValue {
+  fun eq(&this, other: &PgValue): Bool = when (this) {
+    is PgValue.Null -> when (other) { is PgValue.Null -> true; else -> false }
+    is PgValue.Bool -> when (other) { is PgValue.Bool -> this.v == other.v; else -> false }
+    is PgValue.Int2 -> when (other) { is PgValue.Int2 -> this.v == other.v; else -> false }
+    is PgValue.Int4 -> when (other) { is PgValue.Int4 -> this.v == other.v; else -> false }
+    is PgValue.Int8 -> when (other) { is PgValue.Int8 -> this.v == other.v; else -> false }
+    is PgValue.Float4 -> when (other) { is PgValue.Float4 -> this.v.toBits() == other.v.toBits(); else -> false }
+    is PgValue.Float8 -> when (other) { is PgValue.Float8 -> this.v.toBits() == other.v.toBits(); else -> false }
+    is PgValue.Text -> when (other) { is PgValue.Text -> this.v == other.v; else -> false }
+    is PgValue.Bytea -> when (other) { is PgValue.Bytea -> this.v == other.v; else -> false }
+    is PgValue.Json -> when (other) { is PgValue.Json -> this.v == other.v; else -> false }
+    is PgValue.Jsonb -> when (other) { is PgValue.Jsonb -> this.v == other.v; else -> false }
+    is PgValue.Uuid -> when (other) { is PgValue.Uuid -> this.v == other.v; else -> false }
+    is PgValue.Timestamp -> when (other) { is PgValue.Timestamp -> this.v == other.v; else -> false }
+    is PgValue.Timestamptz -> when (other) { is PgValue.Timestamptz -> this.v == other.v; else -> false }
+    is PgValue.Raw -> when (other) { is PgValue.Raw -> this.oid == other.oid && this.bytes == other.bytes; else -> false }
+  }
+}
+
+fun pgValueOid(v: &PgValue): U32 = when (v) {
+  is PgValue.Null -> OID_UNSPECIFIED
+  is PgValue.Bool -> OID_BOOL
+  is PgValue.Int2 -> OID_INT2
+  is PgValue.Int4 -> OID_INT4
+  is PgValue.Int8 -> OID_INT8
+  is PgValue.Float4 -> OID_FLOAT4
+  is PgValue.Float8 -> OID_FLOAT8
+  is PgValue.Text -> OID_TEXT
+  is PgValue.Bytea -> OID_BYTEA
+  is PgValue.Json -> OID_JSON
+  is PgValue.Jsonb -> OID_JSONB
+  is PgValue.Uuid -> OID_UUID
+  is PgValue.Timestamp -> OID_TIMESTAMP
+  is PgValue.Timestamptz -> OID_TIMESTAMPTZ
+  is PgValue.Raw -> v.oid
+}
+
+// Encode a PgValue into PostgreSQL text wire format (`PgCell.Null` => SQL NULL).
+fun pgValueEncodeText(v: &PgValue): PgCell = when (v) {
+  is PgValue.Null -> PgCell.Null
+  is PgValue.Bool -> PgCell.Val(if (v.v) { b"t" } else { b"f" })
+  is PgValue.Int2 -> {
+    var sb = stringBuilder()
+    sb.addI64(v.v.toI64())
+    PgCell.Val(sb.build().utf8)
+  }
+  is PgValue.Int4 -> {
+    var sb = stringBuilder()
+    sb.addI64(v.v.toI64())
+    PgCell.Val(sb.build().utf8)
+  }
+  is PgValue.Int8 -> {
+    var sb = stringBuilder()
+    sb.addI64(v.v)
+    PgCell.Val(sb.build().utf8)
+  }
+  is PgValue.Float4 -> {
+    var sb = stringBuilder()
+    sb.addF64(v.v.toF64())
+    PgCell.Val(sb.build().utf8)
+  }
+  is PgValue.Float8 -> {
+    var sb = stringBuilder()
+    sb.addF64(v.v)
+    PgCell.Val(sb.build().utf8)
+  }
+  is PgValue.Text -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Bytea -> PgCell.Val(encodeByteaHex(v.v))
+  is PgValue.Json -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Jsonb -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Uuid -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Timestamp -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Timestamptz -> PgCell.Val(v.v.share().utf8)
+  is PgValue.Raw -> PgCell.Val(v.bytes.share())
+}
+
+// Decode a PostgreSQL text-encoded cell into a typed PgValue using its column OID.
+fun pgValueDecodeText(oid: U32, cell: &PgCell): Result<PgValue, String> {
+  val raw = when (cell) {
+    is PgCell.Null -> return Ok(PgValue.Null)
+    is PgCell.Val -> cell.bytes.share()
+  }
+  if (oid == OID_BOOL) {
+    if (raw.len > 0u64 && (raw[0u64] == 116u8 || raw[0u64] == 84u8 || raw[0u64] == 49u8)) {
+      return Ok(PgValue.Bool(true))
+    }
+    if (raw.len > 0u64 && (raw[0u64] == 102u8 || raw[0u64] == 70u8 || raw[0u64] == 48u8)) {
+      return Ok(PgValue.Bool(false))
+    }
+    return Err("invalid boolean text value")
+  }
+  if (oid == OID_BYTEA) {
+    val bs = decodeByteaText(raw)?
+    return Ok(PgValue.Bytea(bs))
+  }
+  val s = fromUtf8Lossy(raw)
+  if (oid == OID_INT2) {
+    val r = parseI64(s, 10u32)
+    val n = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("invalid int2: $s")
+    }
+    if (n < -32768i64 || n > 32767i64) { return Err("int2 out of range: $s") }
+    return Ok(PgValue.Int2(n.truncI16()))
+  }
+  if (oid == OID_INT4) {
+    val r = parseI64(s, 10u32)
+    val n = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("invalid int4: $s")
+    }
+    if (n < -2147483648i64 || n > 2147483647i64) { return Err("int4 out of range: $s") }
+    return Ok(PgValue.Int4(n.truncI32()))
+  }
+  if (oid == OID_INT8) {
+    val r = parseI64(s, 10u32)
+    val n = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("invalid int8: $s")
+    }
+    return Ok(PgValue.Int8(n))
+  }
+  if (oid == OID_FLOAT4) {
+    val r = parseF32(s)
+    val f = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("invalid float4: $s")
+    }
+    return Ok(PgValue.Float4(f))
+  }
+  if (oid == OID_FLOAT8) {
+    val r = parseF64(s)
+    val f = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("invalid float8: $s")
+    }
+    return Ok(PgValue.Float8(f))
+  }
+  if (oid == OID_JSON) { return Ok(PgValue.Json(s)) }
+  if (oid == OID_JSONB) { return Ok(PgValue.Jsonb(s)) }
+  if (oid == OID_UUID) { return Ok(PgValue.Uuid(s)) }
+  if (oid == OID_TIMESTAMP) { return Ok(PgValue.Timestamp(s)) }
+  if (oid == OID_TIMESTAMPTZ) { return Ok(PgValue.Timestamptz(s)) }
+  if (oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_BPCHAR || oid == OID_NAME || oid == OID_CHAR || oid == OID_NUMERIC || oid == OID_DATE || oid == OID_TIME) {
+    return Ok(PgValue.Text(s))
+  }
+  Ok(PgValue.Raw(oid, raw))
+}
+
+// ---- PgColumn & PgRow ---------------------------------------------------------------------
+
+@derive(Eq)
+data PgColumn(val name: String, val typeOid: U32, val format: U16)
+
+@derive(Eq)
+data PgRow(val columns: Buf<PgColumn>, val values: Buf<PgCell>)
+
+fun PgRow.len(&this): U64 = this.values.len
+
+fun PgRow.columnIndex(&this, name: &String): U64? {
+  for (i in 0u64 until this.columns.len) {
+    if (this.columns[i].name == name) { return i }
+  }
+  null
+}
+
+fun PgRow.isNull(&this, idx: U64): Bool {
+  if (idx >= this.values.len) { return true }
+  val c = this.values[idx].share()
+  when (c) {
+    is PgCell.Null -> true
+    is PgCell.Val -> false
+  }
+}
+
+fun PgRow.isNullByName(&this, name: &String): Bool {
+  val idx = this.columnIndex(name) ?: return true
+  this.isNull(idx)
+}
+
+fun PgRow.getCell(&this, idx: U64): Result<PgCell, String> {
+  if (idx >= this.values.len) { return Err("column index $idx out of bounds (len ${this.values.len})") }
+  val c = this.values[idx].share()
+  when (c) {
+    is PgCell.Null -> Ok(PgCell.Null)
+    is PgCell.Val -> Ok(PgCell.Val(c.bytes.share()))
+  }
+}
+
+fun PgRow.getStrOpt(&this, idx: U64): Result<String?, String> {
+  val cell = this.getCell(idx)?
+  when (cell) {
+    is PgCell.Null -> Ok(null)
+    is PgCell.Val -> Ok(fromUtf8Lossy(cell.bytes))
+  }
+}
+
+fun PgRow.getStr(&this, idx: U64): Result<String, String> {
+  val s = this.getStrOpt(idx)?
+  if (s == null) { return Err("column $idx is NULL") }
+  Ok(s)
+}
+
+fun PgRow.getBoolOpt(&this, idx: U64): Result<Bool?, String> {
+  val cell = this.getCell(idx)?
+  val raw = when (cell) {
+    is PgCell.Null -> return Ok(null)
+    is PgCell.Val -> cell.bytes.share()
+  }
+  if (raw.len > 0u64 && (raw[0u64] == 116u8 || raw[0u64] == 84u8 || raw[0u64] == 49u8)) { return Ok(true) }
+  if (raw.len > 0u64 && (raw[0u64] == 102u8 || raw[0u64] == 70u8 || raw[0u64] == 48u8)) { return Ok(false) }
+  Err("column $idx is not a valid bool")
+}
+
+fun PgRow.getBool(&this, idx: U64): Result<Bool, String> {
+  val v = this.getBoolOpt(idx)?
+  if (v == null) { return Err("column $idx is NULL") }
+  Ok(v)
+}
+
+fun PgRow.getI64Opt(&this, idx: U64): Result<I64?, String> {
+  val s = this.getStrOpt(idx)? ?: return Ok(null)
+  val r = parseI64(s, 10u32)
+  when (r) {
+    is Ok -> Ok(r.value)
+    is Err -> Err("column $idx is not a valid i64: $s")
+  }
+}
+
+fun PgRow.getI64(&this, idx: U64): Result<I64, String> {
+  val v = this.getI64Opt(idx)? ?: return Err("column $idx is NULL")
+  Ok(v)
+}
+
+fun PgRow.getI32Opt(&this, idx: U64): Result<I32?, String> {
+  val n = this.getI64Opt(idx)? ?: return Ok(null)
+  if (n < -2147483648i64 || n > 2147483647i64) { return Err("column $idx out of i32 range: $n") }
+  Ok(n.truncI32())
+}
+
+fun PgRow.getI32(&this, idx: U64): Result<I32, String> {
+  val v = this.getI32Opt(idx)? ?: return Err("column $idx is NULL")
+  Ok(v)
+}
+
+fun PgRow.getI16(&this, idx: U64): Result<I16, String> {
+  val n = this.getI64(idx)?
+  if (n < -32768i64 || n > 32767i64) { return Err("column $idx out of i16 range: $n") }
+  Ok(n.truncI16())
+}
+
+fun PgRow.getF64Opt(&this, idx: U64): Result<F64?, String> {
+  val s = this.getStrOpt(idx)? ?: return Ok(null)
+  val r = parseF64(s)
+  when (r) {
+    is Ok -> Ok(r.value)
+    is Err -> Err("column $idx is not a valid f64: $s")
+  }
+}
+
+fun PgRow.getF64(&this, idx: U64): Result<F64, String> {
+  val v = this.getF64Opt(idx)?
+  if (v == null) { return Err("column $idx is NULL") }
+  Ok(v)
+}
+
+fun PgRow.getF32(&this, idx: U64): Result<F32, String> {
+  val s = this.getStr(idx)?
+  val r = parseF32(s)
+  when (r) {
+    is Ok -> Ok(r.value)
+    is Err -> Err("column $idx is not a valid f32: $s")
+  }
+}
+
+fun PgRow.getBytesOpt(&this, idx: U64): Result<Bytes?, String> {
+  val cell = this.getCell(idx)?
+  val raw = when (cell) {
+    is PgCell.Null -> return Ok(null)
+    is PgCell.Val -> cell.bytes.share()
+  }
+  val decoded = decodeByteaText(raw)?
+  Ok(decoded)
+}
+
+fun PgRow.getBytes(&this, idx: U64): Result<Bytes, String> {
+  val v = this.getBytesOpt(idx)?
+  if (v == null) { return Err("column $idx is NULL") }
+  Ok(v)
+}
+
+fun PgRow.getValue(&this, idx: U64): Result<PgValue, String> {
+  if (idx >= this.values.len) { return Err("column index $idx out of bounds") }
+  val oid = if (idx < this.columns.len) { this.columns[idx].typeOid } else { OID_TEXT }
+  pgValueDecodeText(oid, this.values[idx])
+}
+
+// ---- Name-based getters -------------------------------------------------------------------
+
+private fun requireCol(row: &PgRow, name: &String): Result<U64, String> {
+  val idx = row.columnIndex(name) ?: return Err("column not found: $name")
+  Ok(idx)
+}
+
+fun PgRow.getStrByName(&this, name: &String): Result<String, String> {
+  val idx = requireCol(this, name)?
+  this.getStr(idx)
+}
+
+fun PgRow.getStrOptByName(&this, name: &String): Result<String?, String> {
+  val idx = requireCol(this, name)?
+  this.getStrOpt(idx)
+}
+
+fun PgRow.getI32ByName(&this, name: &String): Result<I32, String> {
+  val idx = requireCol(this, name)?
+  this.getI32(idx)
+}
+
+fun PgRow.getI64ByName(&this, name: &String): Result<I64, String> {
+  val idx = requireCol(this, name)?
+  this.getI64(idx)
+}
+
+fun PgRow.getF64ByName(&this, name: &String): Result<F64, String> {
+  val idx = requireCol(this, name)?
+  this.getF64(idx)
+}
+
+fun PgRow.getBoolByName(&this, name: &String): Result<Bool, String> {
+  val idx = requireCol(this, name)?
+  this.getBool(idx)
+}
+
+fun PgRow.getBytesByName(&this, name: &String): Result<Bytes, String> {
+  val idx = requireCol(this, name)?
+  this.getBytes(idx)
+}
+
+fun PgRow.getValueByName(&this, name: &String): Result<PgValue, String> {
+  val idx = requireCol(this, name)?
+  this.getValue(idx)
+}

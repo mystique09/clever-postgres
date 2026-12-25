@@ -1,0 +1,602 @@
+package clever_postgres
+
+import std.strings.{fromUtf8Lossy, parseU64}
+
+// PostgreSQL Wire Protocol v3.0 encoder & streaming frame decoder (pure CleverLang).
+// Spec: https://www.postgresql.org/docs/current/protocol-message-formats.html
+
+const PG_PROTOCOL_V3: U32 = 196608u32       // (3 << 16) | 0
+const PG_SSL_REQUEST_CODE: U32 = 80877103u32 // (1234 << 16) | 5679
+const PG_CANCEL_CODE: U32 = 80877102u32      // (1234 << 16) | 5678
+
+// Transaction status bytes in ReadyForQuery ('Z')
+const TX_IDLE: U8 = 73u8       // 'I' - idle (not in a transaction block)
+const TX_IN_TX: U8 = 84u8      // 'T' - in a transaction block
+const TX_FAILED: U8 = 69u8     // 'E' - in a failed transaction block
+
+// A nullable wire cell (SQL NULL vs raw wire bytes).
+@derive(Eq)
+enum PgCell {
+  Null,
+  Val(val bytes: Bytes)
+}
+
+// ---- Big-endian helpers -------------------------------------------------------------------
+
+fun pushBe16(out: &mut Buf<U8>, v: U16) {
+  out.push((v >> 8).truncU8())
+  out.push((v & 0xffu16).truncU8())
+}
+
+fun pushBe32(out: &mut Buf<U8>, v: U32) {
+  out.push((v >> 24).truncU8())
+  out.push(((v >> 16) & 0xffu32).truncU8())
+  out.push(((v >> 8) & 0xffu32).truncU8())
+  out.push((v & 0xffu32).truncU8())
+}
+
+fun pushI32Be(out: &mut Buf<U8>, v: I32) {
+  pushBe32(out, v.truncU32())
+}
+
+fun pushBe64(out: &mut Buf<U8>, v: U64) {
+  pushBe32(out, (v >> 32).truncU32())
+  pushBe32(out, (v & 0xffffffffu64).truncU32())
+}
+
+fun pushCStr(out: &mut Buf<U8>, s: &String) {
+  out.append(s.utf8)
+  out.push(0u8)
+}
+
+fun pushCBytes(out: &mut Buf<U8>, b: &Bytes) {
+  out.append(b)
+  out.push(0u8)
+}
+
+fun readBe16(b: &Bytes, pos: U64): U16
+  requires pos + 2u64 <= b.len
+{
+  (b[pos].toU16() << 8) | b[pos + 1u64].toU16()
+}
+
+fun readBe32(b: &Bytes, pos: U64): U32
+  requires pos + 4u64 <= b.len
+{
+  (b[pos].toU32() << 24) |
+    (b[pos + 1u64].toU32() << 16) |
+    (b[pos + 2u64].toU32() << 8) |
+    b[pos + 3u64].toU32()
+}
+
+fun readI32Be(b: &Bytes, pos: U64): I32
+  requires pos + 4u64 <= b.len
+{
+  readBe32(b, pos).truncI32()
+}
+
+fun readBe64(b: &Bytes, pos: U64): U64
+  requires pos + 8u64 <= b.len
+{
+  (readBe32(b, pos).toU64() << 32) | readBe32(b, pos + 4u64).toU64()
+}
+
+// Wrap a tagged frontend message: tag (1B) + length (4B incl self) + body.
+private fun finishTaggedMsg(tag: U8, body: &Bytes): Bytes {
+  var out = Bytes.withCapacity(5u64 + body.len)
+  out.push(tag)
+  pushBe32(out, (body.len + 4u64).truncU32())
+  out.append(body)
+  out
+}
+
+// ---- Frontend message encoders ------------------------------------------------------------
+
+// 8-byte SSLRequest sent prior to StartupMessage when SSL is requested.
+fun encodeSslRequest(): Bytes {
+  var out = Bytes.withCapacity(8u64)
+  pushBe32(out, 8u32)
+  pushBe32(out, PG_SSL_REQUEST_CODE)
+  out
+}
+
+// 16-byte CancelRequest sent on a separate TCP connection to cancel a running query.
+fun encodeCancelRequest(pid: U32, secretKey: U32): Bytes {
+  var out = Bytes.withCapacity(16u64)
+  pushBe32(out, 16u32)
+  pushBe32(out, PG_CANCEL_CODE)
+  pushBe32(out, pid)
+  pushBe32(out, secretKey)
+  out
+}
+
+// StartupMessage (no leading type byte): len(4) + version(4) + key\0val\0... + \0.
+fun encodeStartup(user: &String, database: &String, applicationName: &String): Bytes {
+  var body = Bytes.withCapacity(96u64)
+  pushBe32(body, PG_PROTOCOL_V3)
+  pushCStr(body, "user")
+  pushCStr(body, user)
+  if (database.utf8.len > 0u64) {
+    pushCStr(body, "database")
+    pushCStr(body, database)
+  }
+  pushCStr(body, "client_encoding")
+  pushCStr(body, "UTF8")
+  if (applicationName.utf8.len > 0u64) {
+    pushCStr(body, "application_name")
+    pushCStr(body, applicationName)
+  }
+  body.push(0u8)
+  var out = Bytes.withCapacity(4u64 + body.len)
+  pushBe32(out, (body.len + 4u64).truncU32())
+  out.append(body)
+  out
+}
+
+// PasswordMessage ('p'): cleartext or md5 password (NUL-terminated).
+fun encodePassword(password: &String): Bytes {
+  var body = Bytes.withCapacity(password.utf8.len + 1u64)
+  pushCStr(body, password)
+  finishTaggedMsg(112u8, body)
+}
+
+// SASLInitialResponse ('p'): mechanism\0 + len(i32) + initial client response bytes.
+fun encodeSaslInitialResponse(mechanism: &String, initialData: &Bytes): Bytes {
+  var body = Bytes.withCapacity(mechanism.utf8.len + 5u64 + initialData.len)
+  pushCStr(body, mechanism)
+  pushI32Be(body, initialData.len.truncI32())
+  body.append(initialData)
+  finishTaggedMsg(112u8, body)
+}
+
+// SASLResponse ('p'): raw client-final bytes (no NUL terminator).
+fun encodeSaslResponse(payload: &Bytes): Bytes {
+  finishTaggedMsg(112u8, payload)
+}
+
+// Query ('Q'): simple query protocol.
+fun encodeSimpleQuery(sql: &String): Bytes {
+  var body = Bytes.withCapacity(sql.utf8.len + 1u64)
+  pushCStr(body, sql)
+  finishTaggedMsg(81u8, body)
+}
+
+// Parse ('P'): statement name, SQL query, parameter type OIDs (0 = unspecified).
+fun encodeParse(stmtName: &String, sql: &String, paramOids: &Buf<U32>): Bytes {
+  var body = Bytes.withCapacity(stmtName.utf8.len + sql.utf8.len + 4u64 + paramOids.len * 4u64)
+  pushCStr(body, stmtName)
+  pushCStr(body, sql)
+  pushBe16(body, paramOids.len.truncU16())
+  for (i in 0u64 until paramOids.len) {
+    pushBe32(body, paramOids[i])
+  }
+  finishTaggedMsg(80u8, body)
+}
+
+// Bind ('B'): portal, statement, param formats, param values (PgCell.Null => -1), result formats.
+fun encodeBind(
+  portalName: &String,
+  stmtName: &String,
+  paramFormats: &Buf<U16>,
+  paramValues: &Buf<PgCell>,
+  resultFormats: &Buf<U16>
+): Bytes {
+  var body = Bytes.withCapacity(64u64)
+  pushCStr(body, portalName)
+  pushCStr(body, stmtName)
+  pushBe16(body, paramFormats.len.truncU16())
+  for (i in 0u64 until paramFormats.len) {
+    pushBe16(body, paramFormats[i])
+  }
+  pushBe16(body, paramValues.len.truncU16())
+  for (i in 0u64 until paramValues.len) {
+    val pv = paramValues[i].share()
+    when (pv) {
+      is PgCell.Null -> pushI32Be(body, -1i32)
+      is PgCell.Val -> {
+        pushI32Be(body, pv.bytes.len.truncI32())
+        body.append(pv.bytes)
+      }
+    }
+  }
+  pushBe16(body, resultFormats.len.truncU16())
+  for (i in 0u64 until resultFormats.len) {
+    pushBe16(body, resultFormats[i])
+  }
+  finishTaggedMsg(66u8, body)
+}
+
+// Describe ('D'): kind is 'S' (83u8, statement) or 'P' (80u8, portal).
+fun encodeDescribe(kind: U8, name: &String): Bytes {
+  var body = Bytes.withCapacity(2u64 + name.utf8.len)
+  body.push(kind)
+  pushCStr(body, name)
+  finishTaggedMsg(68u8, body)
+}
+
+// Execute ('E'): portal name + max rows (0 = unlimited).
+fun encodeExecute(portalName: &String, maxRows: U32): Bytes {
+  var body = Bytes.withCapacity(5u64 + portalName.utf8.len)
+  pushCStr(body, portalName)
+  pushBe32(body, maxRows)
+  finishTaggedMsg(69u8, body)
+}
+
+// Sync ('S'): ends extended query batch; server replies with ReadyForQuery.
+fun encodeSync(): Bytes {
+  finishTaggedMsg(83u8, Bytes())
+}
+
+// Flush ('H'): asks server to flush send buffer without ending transaction/sync.
+fun encodeFlush(): Bytes {
+  finishTaggedMsg(72u8, Bytes())
+}
+
+// Close ('C'): kind is 'S' (83u8, statement) or 'P' (80u8, portal).
+fun encodeClose(kind: U8, name: &String): Bytes {
+  var body = Bytes.withCapacity(2u64 + name.utf8.len)
+  body.push(kind)
+  pushCStr(body, name)
+  finishTaggedMsg(67u8, body)
+}
+
+// Terminate ('X'): graceful session close.
+fun encodeTerminate(): Bytes {
+  finishTaggedMsg(88u8, Bytes())
+}
+
+// ---- Backend message types & streaming decoder --------------------------------------------
+
+@derive(Eq)
+data PgFieldDesc(
+  val name: String,
+  val tableOid: U32,
+  val colAttr: I16,
+  val typeOid: U32,
+  val typeSize: I16,
+  val typeMod: I32,
+  val format: U16
+)
+
+@derive(Eq)
+data PgErrorFields(
+  val severity: String,
+  val code: String,
+  val message: String,
+  val detail: String,
+  val hint: String,
+  val position: String,
+  val constraint: String,
+  val table: String,
+  val column: String
+)
+
+fun emptyPgErrorFields(): PgErrorFields =
+  PgErrorFields("", "", "", "", "", "", "", "", "")
+
+fun PgErrorFields.clone(&this): PgErrorFields =
+  PgErrorFields(
+    this.severity.share(),
+    this.code.share(),
+    this.message.share(),
+    this.detail.share(),
+    this.hint.share(),
+    this.position.share(),
+    this.constraint.share(),
+    this.table.share(),
+    this.column.share()
+  )
+
+fun PgErrorFields.format(&this): String {
+  var out = if (this.severity.utf8.len > 0u64) { "${this.severity}" } else { "ERROR" }
+  if (this.code.utf8.len > 0u64) { out = "$out [${this.code}]" }
+  out = "$out: ${this.message}"
+  if (this.detail.utf8.len > 0u64) { out = "$out (detail: ${this.detail})" }
+  if (this.hint.utf8.len > 0u64) { out = "$out (hint: ${this.hint})" }
+  out
+}
+
+@derive(Eq)
+enum AuthReq {
+  Ok,
+  CleartextPassword,
+  Md5Password(val salt: Bytes),
+  Sasl(val mechanisms: Buf<String>),
+  SaslContinue(val payload: Bytes),
+  SaslFinal(val payload: Bytes),
+  Unsupported(val code: U32)
+}
+
+@derive(Eq)
+enum BackendMsg {
+  Auth(val req: AuthReq),
+  ParameterStatus(val name: String, val value: String),
+  BackendKeyData(val pid: U32, val secretKey: U32),
+  ReadyForQuery(val txStatus: U8),
+  RowDescription(val fields: Buf<PgFieldDesc>),
+  ParameterDescription(val oids: Buf<U32>),
+  DataRow(val cols: Buf<PgCell>),
+  CommandComplete(val tag: String),
+  ParseComplete,
+  BindComplete,
+  CloseComplete,
+  NoData,
+  PortalSuspended,
+  EmptyQueryResponse,
+  ErrorResponse(val err: PgErrorFields),
+  NoticeResponse(val notice: PgErrorFields),
+  NotificationResponse(val pid: U32, val channel: String, val payload: String),
+  Unknown(val tag: U8, val payload: Bytes)
+}
+
+@derive(Eq)
+enum DecodeResult {
+  Incomplete,
+  Frame(val msg: BackendMsg, val nextPos: U64),
+  ProtocolError(val reason: String)
+}
+
+private data CStrRes(val text: String, val nextPos: U64)
+
+private fun copyRange(b: &Bytes, from: U64, to: U64): Bytes {
+  var out = Bytes.withCapacity(if (to > from) { to - from } else { 0u64 })
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+private fun readCStr(b: &Bytes, pos: U64, end: U64): CStrRes? {
+  var i = pos
+  while (i < end && i < b.len) decreases (b.len - i) {
+    if (b[i] == 0u8) {
+      val s = fromUtf8Lossy(copyRange(b, pos, i))
+      return CStrRes(s, i + 1u64)
+    }
+    i = i + 1u64
+  }
+  null
+}
+
+private fun decodeErrorFields(b: &Bytes, start: U64, end: U64): PgErrorFields {
+  var severity = ""
+  var code = ""
+  var message = ""
+  var detail = ""
+  var hint = ""
+  var position = ""
+  var constraint = ""
+  var table = ""
+  var column = ""
+  var p = start
+  while (p < end && p < b.len) decreases (b.len - p) {
+    val fieldType = b[p]
+    p = p + 1u64
+    if (fieldType == 0u8) { break }
+    val next = readCStr(b, p, end)
+    if (next == null) { break }
+    val valStr = next.text.share()
+    p = next.nextPos
+    if (fieldType == 86u8) { severity = valStr }             // 'V' (non-localized)
+    else if (fieldType == 83u8 && severity.utf8.len == 0u64) { severity = valStr } // 'S'
+    else if (fieldType == 67u8) { code = valStr }            // 'C' SQLSTATE
+    else if (fieldType == 77u8) { message = valStr }         // 'M'
+    else if (fieldType == 68u8) { detail = valStr }          // 'D'
+    else if (fieldType == 72u8) { hint = valStr }            // 'H'
+    else if (fieldType == 80u8) { position = valStr }        // 'P'
+    else if (fieldType == 110u8) { constraint = valStr }     // 'n'
+    else if (fieldType == 116u8) { table = valStr }          // 't'
+    else if (fieldType == 99u8) { column = valStr }          // 'c'
+  }
+  PgErrorFields(severity, code, message, detail, hint, position, constraint, table, column)
+}
+
+private fun decodeAuth(b: &Bytes, start: U64, end: U64): Result<AuthReq, String> {
+  if (end - start < 4u64 || start + 4u64 > b.len) { return Err("truncated Authentication message") }
+  val code = readBe32(b, start)
+  val bodyStart = start + 4u64
+  if (code == 0u32) { return Ok(AuthReq.Ok) }
+  if (code == 3u32) { return Ok(AuthReq.CleartextPassword) }
+  if (code == 5u32) {
+    if (end - bodyStart < 4u64) { return Err("truncated MD5 salt") }
+    return Ok(AuthReq.Md5Password(copyRange(b, bodyStart, bodyStart + 4u64)))
+  }
+  if (code == 10u32) {
+    var mechs = Buf<String>()
+    var p = bodyStart
+    while (p < end && p < b.len) decreases (b.len - p) {
+      if (b[p] == 0u8) { break }
+      val next = readCStr(b, p, end)
+      if (next == null) { break }
+      mechs.push(next.text.share())
+      p = next.nextPos
+    }
+    return Ok(AuthReq.Sasl(mechs))
+  }
+  if (code == 11u32) {
+    return Ok(AuthReq.SaslContinue(copyRange(b, bodyStart, end)))
+  }
+  if (code == 12u32) {
+    return Ok(AuthReq.SaslFinal(copyRange(b, bodyStart, end)))
+  }
+  Ok(AuthReq.Unsupported(code))
+}
+
+private fun decodeRowDescription(b: &Bytes, start: U64, end: U64): Result<Buf<PgFieldDesc>, String> {
+  if (end - start < 2u64 || start + 2u64 > b.len) { return Err("truncated RowDescription") }
+  val count = readBe16(b, start).toU64()
+  var fields = Buf<PgFieldDesc>()
+  var p = start + 2u64
+  for (i in 0u64 until count) {
+    val nameRes = readCStr(b, p, end)
+    if (nameRes == null) { return Err("truncated field name in RowDescription") }
+    val name = nameRes.text.share()
+    p = nameRes.nextPos
+    if (p + 18u64 > end || p + 18u64 > b.len) { return Err("truncated field metadata in RowDescription") }
+    val tableOid = readBe32(b, p)
+    val colAttr = readBe16(b, p + 4u64).truncI16()
+    val typeOid = readBe32(b, p + 6u64)
+    val typeSize = readBe16(b, p + 10u64).truncI16()
+    val typeMod = readI32Be(b, p + 12u64)
+    val format = readBe16(b, p + 16u64)
+    p = p + 18u64
+    fields.push(PgFieldDesc(name, tableOid, colAttr, typeOid, typeSize, typeMod, format))
+  }
+  Ok(fields)
+}
+
+private fun decodeDataRow(b: &Bytes, start: U64, end: U64): Result<Buf<PgCell>, String> {
+  if (end - start < 2u64 || start + 2u64 > b.len) { return Err("truncated DataRow") }
+  val count = readBe16(b, start).toU64()
+  var cols = Buf<PgCell>()
+  var p = start + 2u64
+  for (i in 0u64 until count) {
+    if (p + 4u64 > end || p + 4u64 > b.len) { return Err("truncated column length in DataRow") }
+    val clen = readI32Be(b, p)
+    p = p + 4u64
+    if (clen < 0i32) {
+      cols.push(PgCell.Null)
+    } else {
+      val ulen = clen.checkedU64()
+      if (p + ulen > end || p + ulen > b.len) { return Err("truncated column payload in DataRow") }
+      cols.push(PgCell.Val(copyRange(b, p, p + ulen)))
+      p = p + ulen
+    }
+  }
+  Ok(cols)
+}
+
+// Decode a single backend wire frame starting at `pos` inside `buf`.
+// Returns `Incomplete` when more bytes must be read from the socket.
+fun tryDecodeBackendMsg(buf: &Bytes, pos: U64): DecodeResult {
+  if (pos + 5u64 > buf.len) { return DecodeResult.Incomplete }
+  val tag = buf[pos]
+  val len32 = readBe32(buf, pos + 1u64)
+  if (len32 < 4u32) { return DecodeResult.ProtocolError("invalid backend message length < 4") }
+  val frameLen = 1u64 + len32.toU64()
+  if (pos + frameLen > buf.len) { return DecodeResult.Incomplete }
+  val start = pos + 5u64
+  val end = pos + frameLen
+
+  // 'R' (82) Authentication*
+  if (tag == 82u8) {
+    val r = decodeAuth(buf, start, end)
+    return when (r) {
+      is Ok -> DecodeResult.Frame(BackendMsg.Auth(r.value.share()), end)
+      is Err -> DecodeResult.ProtocolError(r.error.share())
+    }
+  }
+  // 'S' (83) ParameterStatus
+  if (tag == 83u8) {
+    val n = readCStr(buf, start, end) ?: return DecodeResult.ProtocolError("bad ParameterStatus name")
+    val v = readCStr(buf, n.nextPos, end) ?: return DecodeResult.ProtocolError("bad ParameterStatus value")
+    return DecodeResult.Frame(BackendMsg.ParameterStatus(n.text.share(), v.text.share()), end)
+  }
+  // 'K' (75) BackendKeyData
+  if (tag == 75u8) {
+    if (end - start < 8u64 || start + 8u64 > buf.len) {
+      return DecodeResult.ProtocolError("truncated BackendKeyData")
+    }
+    val pid = readBe32(buf, start)
+    val key = readBe32(buf, start + 4u64)
+    return DecodeResult.Frame(BackendMsg.BackendKeyData(pid, key), end)
+  }
+  // 'Z' (90) ReadyForQuery
+  if (tag == 90u8) {
+    if (end - start < 1u64 || start >= buf.len) {
+      return DecodeResult.ProtocolError("truncated ReadyForQuery")
+    }
+    return DecodeResult.Frame(BackendMsg.ReadyForQuery(buf[start]), end)
+  }
+  // 'T' (84) RowDescription
+  if (tag == 84u8) {
+    val r = decodeRowDescription(buf, start, end)
+    return when (r) {
+      is Ok -> DecodeResult.Frame(BackendMsg.RowDescription(r.value.share()), end)
+      is Err -> DecodeResult.ProtocolError(r.error.share())
+    }
+  }
+  // 't' (116) ParameterDescription
+  if (tag == 116u8) {
+    if (end - start < 2u64 || start + 2u64 > buf.len) {
+      return DecodeResult.ProtocolError("truncated ParameterDescription")
+    }
+    val count = readBe16(buf, start).toU64()
+    var oids = Buf<U32>()
+    var p = start + 2u64
+    for (i in 0u64 until count) {
+      if (p + 4u64 > end || p + 4u64 > buf.len) {
+        return DecodeResult.ProtocolError("truncated OID in ParameterDescription")
+      }
+      oids.push(readBe32(buf, p))
+      p = p + 4u64
+    }
+    return DecodeResult.Frame(BackendMsg.ParameterDescription(oids), end)
+  }
+  // 'D' (68) DataRow
+  if (tag == 68u8) {
+    val r = decodeDataRow(buf, start, end)
+    return when (r) {
+      is Ok -> DecodeResult.Frame(BackendMsg.DataRow(r.value.share()), end)
+      is Err -> DecodeResult.ProtocolError(r.error.share())
+    }
+  }
+  // 'C' (67) CommandComplete
+  if (tag == 67u8) {
+    val t = readCStr(buf, start, end) ?: return DecodeResult.ProtocolError("bad CommandComplete tag")
+    return DecodeResult.Frame(BackendMsg.CommandComplete(t.text.share()), end)
+  }
+  // '1' (49) ParseComplete
+  if (tag == 49u8) { return DecodeResult.Frame(BackendMsg.ParseComplete, end) }
+  // '2' (50) BindComplete
+  if (tag == 50u8) { return DecodeResult.Frame(BackendMsg.BindComplete, end) }
+  // '3' (51) CloseComplete
+  if (tag == 51u8) { return DecodeResult.Frame(BackendMsg.CloseComplete, end) }
+  // 'n' (110) NoData
+  if (tag == 110u8) { return DecodeResult.Frame(BackendMsg.NoData, end) }
+  // 's' (115) PortalSuspended
+  if (tag == 115u8) { return DecodeResult.Frame(BackendMsg.PortalSuspended, end) }
+  // 'I' (73) EmptyQueryResponse
+  if (tag == 73u8) { return DecodeResult.Frame(BackendMsg.EmptyQueryResponse, end) }
+  // 'E' (69) ErrorResponse
+  if (tag == 69u8) {
+    return DecodeResult.Frame(BackendMsg.ErrorResponse(decodeErrorFields(buf, start, end)), end)
+  }
+  // 'N' (78) NoticeResponse
+  if (tag == 78u8) {
+    return DecodeResult.Frame(BackendMsg.NoticeResponse(decodeErrorFields(buf, start, end)), end)
+  }
+  // 'A' (65) NotificationResponse
+  if (tag == 65u8) {
+    if (end - start < 4u64 || start + 4u64 > buf.len) {
+      return DecodeResult.ProtocolError("truncated NotificationResponse")
+    }
+    val pid = readBe32(buf, start)
+    val c = readCStr(buf, start + 4u64, end) ?: return DecodeResult.ProtocolError("bad NotificationResponse channel")
+    val pl = readCStr(buf, c.nextPos, end) ?: return DecodeResult.ProtocolError("bad NotificationResponse payload")
+    return DecodeResult.Frame(BackendMsg.NotificationResponse(pid, c.text.share(), pl.text.share()), end)
+  }
+
+  DecodeResult.Frame(BackendMsg.Unknown(tag, copyRange(buf, start, end)), end)
+}
+
+// Parse trailing affected row count from a CommandComplete tag
+// (e.g. "INSERT 0 1" -> 1, "UPDATE 5" -> 5, "DELETE 2" -> 2, "CREATE TABLE" -> 0).
+fun parseCommandTagRows(tag: &String): U64 {
+  val b = tag.utf8
+  if (b.len == 0u64) { return 0u64 }
+  var lastSpace = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 32u8) { lastSpace = i }
+  }
+  if (lastSpace >= b.len || lastSpace + 1u64 >= b.len) { return 0u64 }
+  val tail = copyRange(b, lastSpace + 1u64, b.len)
+  val s = String.fromUtf8(tail) ?: return 0u64
+  val r = parseU64(s, 10u32)
+  when (r) {
+    is Ok -> r.value
+    is Err -> 0u64
+  }
+}

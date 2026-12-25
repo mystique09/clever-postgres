@@ -1,0 +1,406 @@
+package clever_postgres
+
+import crypto.hash.sha256
+import std.base64.{base64Decode, base64Encode}
+import std.strings.{parseU64, stringBuilder}
+
+// Pure CleverLang authentication primitives for PostgreSQL:
+// - HMAC-SHA-256 & PBKDF2-HMAC-SHA-256
+// - SCRAM-SHA-256 (RFC 5802 / RFC 7677) with constant-time ServerSignature verification
+// - MD5 password authentication (RFC 1321) for legacy servers
+
+// ---- SHA-256 / HMAC-SHA-256 / PBKDF2-HMAC-SHA-256 -----------------------------------------
+
+private fun sha256Arr(msg: &Bytes): Array<U8, 32> {
+  var out: Array<U8, 32> = [0u8; 32]
+  sha256(out, msg)
+  out
+}
+
+fun sha256Bytes(msg: &Bytes): Bytes {
+  val arr = sha256Arr(msg)
+  var out = Bytes.zeros(32u64)
+  for (i in 0u64 until 32u64) { out[i] = arr[i] }
+  out
+}
+
+private fun hmacKeyBlock(key: &Bytes): Array<U8, 64> {
+  var blk: Array<U8, 64> = [0u8; 64]
+  if (key.len > 64u64) {
+    val h = sha256Arr(key)
+    for (i in 0u64 until 32u64) { blk[i] = h[i] }
+  } else {
+    for (i in 0u64 until key.len) { blk[i] = key[i] }
+  }
+  blk
+}
+
+fun hmacSha256(key: &Bytes, msg: &Bytes): Bytes {
+  val kblk = hmacKeyBlock(key)
+  var inner = Bytes.withCapacity(64u64 + msg.len)
+  for (i in 0u64 until 64u64) { inner.push(kblk[i] ^ 0x36u8) }
+  inner.append(msg)
+  val ih = sha256Arr(inner)
+
+  var outer = Bytes.zeros(96u64)
+  for (i in 0u64 until 64u64) { outer[i] = kblk[i] ^ 0x5cu8 }
+  for (i in 0u64 until 32u64) { outer[64u64 + i] = ih[i] }
+  sha256Bytes(outer)
+}
+
+// PBKDF2-HMAC-SHA-256 (single 32-byte block, INT(1)), i.e. RFC 5802 Hi(str, salt, i).
+fun pbkdf2HmacSha256(password: &Bytes, salt: &Bytes, iterations: U64): Bytes {
+  if (iterations == 0u64) { return Bytes.zeros(32u64) }
+  val kblk = hmacKeyBlock(password)
+  var ipad = Bytes.zeros(64u64)
+  var opad = Bytes.zeros(64u64)
+  for (i in 0u64 until 64u64) {
+    ipad[i] = kblk[i] ^ 0x36u8
+    opad[i] = kblk[i] ^ 0x5cu8
+  }
+
+  // U1 = HMAC(password, salt || INT(1))
+  var firstIn = Bytes.withCapacity(64u64 + salt.len + 4u64)
+  firstIn.append(ipad)
+  firstIn.append(salt)
+  firstIn.push(0u8)
+  firstIn.push(0u8)
+  firstIn.push(0u8)
+  firstIn.push(1u8)
+  val ih1 = sha256Arr(firstIn)
+
+  var outerBuf = Bytes.zeros(96u64)
+  for (i in 0u64 until 64u64) { outerBuf[i] = opad[i] }
+  for (i in 0u64 until 32u64) { outerBuf[64u64 + i] = ih1[i] }
+  var u = sha256Arr(outerBuf)
+  var acc = u
+
+  var innerBuf = Bytes.zeros(96u64)
+  for (i in 0u64 until 64u64) { innerBuf[i] = ipad[i] }
+
+  for (iter in 1u64 until iterations) {
+    for (i in 0u64 until 32u64) { innerBuf[64u64 + i] = u[i] }
+    val ih = sha256Arr(innerBuf)
+    for (i in 0u64 until 32u64) { outerBuf[64u64 + i] = ih[i] }
+    u = sha256Arr(outerBuf)
+    for (i in 0u64 until 32u64) { acc[i] = acc[i] ^ u[i] }
+  }
+
+  var out = Bytes.zeros(32u64)
+  for (i in 0u64 until 32u64) { out[i] = acc[i] }
+  out
+}
+
+// Constant-time byte comparison.
+fun ctBytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  var diff = 0u8
+  for (i in 0u64 until a.len) {
+    diff = diff | (a[i] ^ b[i])
+  }
+  diff == 0u8
+}
+
+// ---- SCRAM-SHA-256 (RFC 5802 / RFC 7677) --------------------------------------------------
+
+data ScramClientState(
+  val clientFirstBare: String,
+  val clientNonce: String,
+  val serverSignature: Bytes
+)
+
+data ScramStartOut(
+  val clientFirst: Bytes,
+  val state: ScramClientState
+)
+
+data ScramStepOut(
+  val clientFinal: Bytes,
+  val state: ScramClientState
+)
+
+fun ScramClientState.clone(&this): ScramClientState =
+  ScramClientState(
+    this.clientFirstBare.share(),
+    this.clientNonce.share(),
+    this.serverSignature.share()
+  )
+
+// Escape '=' -> '=3D' and ',' -> '=2C' per RFC 5802 §5.1.
+fun scramEscapeUser(u: &String): String {
+  val b = u.utf8
+  var sb = stringBuilder()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 61u8) { sb.add("=3D") }
+    else if (c == 44u8) { sb.add("=2C") }
+    else {
+      var one = Bytes.zeros(1u64)
+      one[0u64] = c
+      val s = String.fromUtf8(one) ?: ""
+      sb.add(s)
+    }
+  }
+  sb.build()
+}
+
+// Begin SCRAM-SHA-256 given caller-supplied random bytes (typically 18-24 random bytes)
+// or a specific client nonce string (for deterministic RFC 7677 vector testing).
+fun scramStartWithNonce(clientNonce: String): ScramStartOut {
+  // PostgreSQL uses the startup message's user; `n=` is empty per PG recommendation.
+  val bare = "n=,r=$clientNonce"
+  val msg = "n,,$bare"
+  ScramStartOut(msg.utf8, ScramClientState(bare, clientNonce, Bytes()))
+}
+
+fun scramStart(randomBytes: &Bytes): ScramStartOut {
+  val nonce = base64Encode(randomBytes)
+  scramStartWithNonce(nonce)
+}
+
+private fun scramSlice(b: &Bytes, from: U64, to: U64): Bytes {
+  var out = Bytes.withCapacity(if (to > from) { to - from } else { 0u64 })
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+private fun startsWithBytes(hay: &Bytes, prefix: &Bytes): Bool {
+  if (hay.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (hay[i] != prefix[i]) { return false }
+  }
+  true
+}
+
+// Process server-first-message ("r=<nonce>,s=<b64salt>,i=<iters>") and produce
+// client-final-message ("c=biws,r=<nonce>,p=<b64proof>") plus updated state holding
+// the expected ServerSignature for server-final verification.
+fun scramStep(
+  state: &ScramClientState,
+  password: &String,
+  serverFirst: &Bytes
+): Result<ScramStepOut, String> {
+  val serverFirstStr = String.fromUtf8(serverFirst.toBuf()) ?: return Err("SCRAM server-first is not UTF-8")
+  var serverNonce = ""
+  var saltB64 = Bytes()
+  var iterCount = 0u64
+  var hasR = false
+  var hasS = false
+  var hasI = false
+
+  var pos = 0u64
+  while (pos < serverFirst.len) decreases (serverFirst.len - pos) {
+    var end = pos
+    while (end < serverFirst.len && serverFirst[end] != 44u8) decreases (serverFirst.len - end) {
+      end = end + 1u64
+    }
+    if (end - pos >= 2u64 && serverFirst[pos + 1u64] == 61u8) {
+      val attr = serverFirst[pos]
+      val vBytes = scramSlice(serverFirst, pos + 2u64, end)
+      if (attr == 114u8) {
+        serverNonce = String.fromUtf8(vBytes) ?: return Err("invalid SCRAM nonce")
+        hasR = true
+      } else if (attr == 115u8) {
+        saltB64 = vBytes
+        hasS = true
+      } else if (attr == 105u8) {
+        val iStr = String.fromUtf8(vBytes) ?: return Err("invalid SCRAM iteration count")
+        val pr = parseU64(iStr, 10u32)
+        iterCount = when (pr) {
+          is Ok -> pr.value
+          is Err -> return Err("invalid SCRAM iteration count: $iStr")
+        }
+        hasI = true
+      }
+    }
+    pos = if (end < serverFirst.len) { end + 1u64 } else { serverFirst.len }
+  }
+
+  if (!hasR || !hasS || !hasI) {
+    return Err("incomplete SCRAM server-first message")
+  }
+  if (!startsWithBytes(serverNonce.utf8, state.clientNonce.utf8)) {
+    return Err("SCRAM server nonce does not begin with client nonce")
+  }
+  if (iterCount == 0u64 || iterCount > 1000000u64) {
+    return Err("SCRAM iteration count out of safe bounds: $iterCount")
+  }
+  val salt = base64Decode(saltB64) ?: return Err("invalid base64 salt in SCRAM server-first")
+
+  val saltedPassword = pbkdf2HmacSha256(password.utf8, salt, iterCount)
+  val clientKey = hmacSha256(saltedPassword, b"Client Key")
+  val storedKey = sha256Bytes(clientKey)
+
+  // channel-binding "n,," => base64("n,,") == "biws"
+  val clientFinalWithoutProof = "c=biws,r=$serverNonce"
+  val authMessage = "${state.clientFirstBare},$serverFirstStr,$clientFinalWithoutProof"
+  val clientSignature = hmacSha256(storedKey, authMessage.utf8)
+
+  if (clientKey.len != 32u64 || clientSignature.len != 32u64) {
+    return Err("internal SCRAM key length error")
+  }
+  var proof = Bytes.zeros(32u64)
+  for (i in 0u64 until 32u64) {
+    proof[i] = clientKey[i] ^ clientSignature[i]
+  }
+  val proofB64 = base64Encode(proof)
+
+  val serverKey = hmacSha256(saltedPassword, b"Server Key")
+  val serverSignature = hmacSha256(serverKey, authMessage.utf8)
+
+  val clientFinal = "$clientFinalWithoutProof,p=$proofB64"
+  Ok(ScramStepOut(
+    clientFinal.utf8,
+    ScramClientState(state.clientFirstBare.share(), state.clientNonce.share(), serverSignature)
+  ))
+}
+
+// Verify server-final-message ("v=<b64sig>" or "e=<error>").
+fun scramVerifyServerFinal(state: &ScramClientState, serverFinal: &Bytes): Result<Bool, String> {
+  if (serverFinal.len >= 2u64 && serverFinal[0u64] == 101u8 && serverFinal[1u64] == 61u8) {
+    val reason = String.fromUtf8(scramSlice(serverFinal, 2u64, serverFinal.len)) ?: "auth error"
+    return Err("SCRAM server rejected authentication: $reason")
+  }
+  var verifierB64 = Bytes()
+  var foundV = false
+  var pos = 0u64
+  while (pos < serverFinal.len) decreases (serverFinal.len - pos) {
+    var end = pos
+    while (end < serverFinal.len && serverFinal[end] != 44u8) decreases (serverFinal.len - end) {
+      end = end + 1u64
+    }
+    if (end - pos >= 2u64 && serverFinal[pos] == 118u8 && serverFinal[pos + 1u64] == 61u8) {
+      verifierB64 = scramSlice(serverFinal, pos + 2u64, end)
+      foundV = true
+      break
+    }
+    pos = if (end < serverFinal.len) { end + 1u64 } else { serverFinal.len }
+  }
+  if (!foundV) { return Err("missing verifier 'v=' in SCRAM server-final") }
+  val serverSig = base64Decode(verifierB64) ?: return Err("invalid base64 verifier in SCRAM server-final")
+  if (!ctBytesEq(serverSig, state.serverSignature)) {
+    return Err("SCRAM server signature verification failed")
+  }
+  Ok(true)
+}
+
+// ---- RFC 1321 MD5 (for PostgreSQL AuthenticationMD5Password) ------------------------------
+
+private const MD5_S: Array<U32, 64> = [
+  7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+  5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+  4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+  6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32
+]
+
+private const MD5_K: Array<U32, 64> = [
+  0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+  0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+  0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+  0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+  0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+  0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+  0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+  0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+  0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+  0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+  0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+  0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+  0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+  0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+  0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+  0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32
+]
+
+private inline fun rotl32(x: U32, c: U32): U32 = (x << (c & 31u32)) | (x >> ((32u32 - c) & 31u32))
+
+fun md5Hex(msg: &Bytes): String {
+  val bitLen = msg.len * 8u64
+  var padded = Bytes.withCapacity(msg.len + 72u64)
+  padded.append(msg)
+  padded.push(0x80u8)
+  while (padded.len % 64u64 != 56u64) decreases (64u64 - ((padded.len + 8u64) % 64u64)) {
+    padded.push(0u8)
+  }
+  for (i in 0u64 until 8u64) {
+    padded.push(((bitLen >> (i * 8u64)) & 0xffu64).truncU8())
+  }
+
+  var a0 = 0x67452301u32
+  var b0 = 0xefcdab89u32
+  var c0 = 0x98badcfeu32
+  var d0 = 0x10325476u32
+
+  val blocks = padded.len / 64u64
+  for (blk in 0u64 until blocks) {
+    val base = blk * 64u64
+    var m: Array<U32, 16> = [0u32; 16]
+    for (j in 0u64 until 16u64) {
+      val o = base + j * 4u64
+      m[j] = padded[o].toU32() |
+        (padded[o + 1u64].toU32() << 8) |
+        (padded[o + 2u64].toU32() << 16) |
+        (padded[o + 3u64].toU32() << 24)
+    }
+    var a = a0
+    var b = b0
+    var c = c0
+    var d = d0
+    for (i in 0u64 until 64u64) {
+      var f = 0u32
+      var g = 0u64
+      if (i < 16u64) {
+        f = (b & c) | ((~b) & d)
+        g = i
+      } else if (i < 32u64) {
+        f = (d & b) | ((~d) & c)
+        g = (5u64 * i + 1u64) % 16u64
+      } else if (i < 48u64) {
+        f = b ^ c ^ d
+        g = (3u64 * i + 5u64) % 16u64
+      } else {
+        f = c ^ (b | (~d))
+        g = (7u64 * i) % 16u64
+      }
+      val temp = d
+      d = c
+      c = b
+      b = b +% rotl32(a +% f +% MD5_K[i] +% m[g], MD5_S[i])
+      a = temp
+    }
+    a0 = a0 +% a
+    b0 = b0 +% b
+    c0 = c0 +% c
+    d0 = d0 +% d
+  }
+
+  val digestWords: Array<U32, 4> = [a0, b0, c0, d0]
+  val hex = b"0123456789abcdef"
+  var out = Bytes.withCapacity(32u64)
+  for (w in 0u64 until 4u64) {
+    val v = digestWords[w]
+    for (bi in 0u64 until 4u64) {
+      val byteVal = ((v >> (bi * 8u64).truncU32()) & 0xffu32).truncU8()
+      out.push(hex[(byteVal >> 4).toU64()])
+      out.push(hex[(byteVal & 0x0fu8).toU64()])
+    }
+  }
+  String(out)
+}
+
+// Compute PostgreSQL MD5 password response: "md5" + md5(md5(password + user) + salt).
+fun pgMd5Password(user: &String, password: &String, salt: &Bytes): String {
+  var first = Bytes.withCapacity(password.utf8.len + user.utf8.len)
+  first.append(password.utf8)
+  first.append(user.utf8)
+  val h1 = md5Hex(first)
+  var second = Bytes.withCapacity(h1.utf8.len + salt.len)
+  second.append(h1.utf8)
+  second.append(salt)
+  val h2 = md5Hex(second)
+  "md5$h2"
+}

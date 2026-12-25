@@ -1,0 +1,6 @@
+[package]
+name = "clever_postgres"
+
+[deps]
+crypto = { hash = "sha256:638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18", caps = [] }
+tls13 = { hash = "sha256:d4199ecc143e73e9b26e606de8675ee2ed4f4250e2dca608fa52fd9a869b146e", caps = [] }

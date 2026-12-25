@@ -1,0 +1,350 @@
+package clever_postgres
+
+import std.base64.base64Encode
+
+// Comprehensive property-based and deterministic specification laws for clever_postgres.
+
+// ---- Big-endian wire codec roundtrips -----------------------------------------------------
+
+law wire_be16_roundtrip(v: U16): {
+  var b = Bytes()
+  pushBe16(b, v)
+  b.len == 2u64 && readBe16(b, 0u64) == v
+}
+
+law wire_be32_roundtrip(v: U32): {
+  var b = Bytes()
+  pushBe32(b, v)
+  b.len == 4u64 && readBe32(b, 0u64) == v
+}
+
+law wire_i32_be_roundtrip(v: I32): {
+  var b = Bytes()
+  pushI32Be(b, v)
+  b.len == 4u64 && readI32Be(b, 0u64) == v
+}
+
+law wire_be64_roundtrip(v: U64): {
+  var b = Bytes()
+  pushBe64(b, v)
+  b.len == 8u64 && readBe64(b, 0u64) == v
+}
+
+// ---- Frontend wire encoder invariants -----------------------------------------------------
+
+law wire_ssl_request_exact(): {
+  val b = encodeSslRequest()
+  b.len == 8u64 && readBe32(b, 0u64) == 8u32 && readBe32(b, 4u64) == 80877103u32
+}
+
+law wire_cancel_request_exact(pid: U32, key: U32): {
+  val b = encodeCancelRequest(pid, key)
+  b.len == 16u64 &&
+    readBe32(b, 0u64) == 16u32 &&
+    readBe32(b, 4u64) == 80877102u32 &&
+    readBe32(b, 8u64) == pid &&
+    readBe32(b, 12u64) == key
+}
+
+law wire_startup_header(): {
+  val b = encodeStartup("alice", "mydb", "clever_app")
+  b.len >= 12u64 &&
+    readBe32(b, 0u64).toU64() == b.len &&
+    readBe32(b, 4u64) == PG_PROTOCOL_V3 &&
+    b[b.len - 1u64] == 0u8
+}
+
+law wire_sync_and_terminate(): {
+  val s = encodeSync()
+  val t = encodeTerminate()
+  s.len == 5u64 && s[0u64] == 83u8 && readBe32(s, 1u64) == 4u32 &&
+    t.len == 5u64 && t[0u64] == 88u8 && readBe32(t, 1u64) == 4u32
+}
+
+law wire_simple_query_frame(): {
+  val q = encodeSimpleQuery("SELECT 1")
+  q.len == 14u64 && q[0u64] == 81u8 && readBe32(q, 1u64) == 13u32 && q[13u64] == 0u8
+}
+
+// ---- Backend wire frame decoder tests -----------------------------------------------------
+
+law wire_decode_ready_for_query(): {
+  var buf = Bytes()
+  buf.push(90u8) // 'Z'
+  pushBe32(buf, 5u32)
+  buf.push(TX_IN_TX)
+  val dec = tryDecodeBackendMsg(buf, 0u64)
+  when (dec) {
+    is DecodeResult.Frame -> dec.nextPos == 6u64 && dec.msg == BackendMsg.ReadyForQuery(TX_IN_TX)
+    else -> false
+  }
+}
+
+law wire_decode_incomplete_never_panics(): {
+  var buf = Bytes()
+  buf.push(90u8)
+  pushBe32(buf, 5u32)
+  // Missing the 1-byte tx status payload
+  tryDecodeBackendMsg(buf, 0u64) == DecodeResult.Incomplete
+}
+
+law wire_decode_error_response(): {
+  var body = Bytes()
+  body.push(86u8); pushCStr(body, "ERROR")
+  body.push(67u8); pushCStr(body, "23505")
+  body.push(77u8); pushCStr(body, "duplicate key value")
+  body.push(68u8); pushCStr(body, "Key (id)=(1) already exists.")
+  body.push(110u8); pushCStr(body, "users_pkey")
+  body.push(0u8)
+  var frame = Bytes()
+  frame.push(69u8) // 'E'
+  pushBe32(frame, (body.len + 4u64).truncU32())
+  frame.append(body)
+
+  val dec = tryDecodeBackendMsg(frame, 0u64)
+  when (dec) {
+    is DecodeResult.Frame -> {
+      val m = dec.msg.share()
+      when (m) {
+        is BackendMsg.ErrorResponse ->
+          m.err.severity == "ERROR" &&
+            m.err.code == "23505" &&
+            m.err.message == "duplicate key value" &&
+            m.err.constraint == "users_pkey"
+        else -> false
+      }
+    }
+    else -> false
+  }
+}
+
+law wire_decode_data_row_null_and_val(): {
+  var body = Bytes()
+  pushBe16(body, 2u16)
+  pushI32Be(body, 5i32)
+  body.append(b"hello")
+  pushI32Be(body, -1i32)
+  var frame = Bytes()
+  frame.push(68u8) // 'D'
+  pushBe32(frame, (body.len + 4u64).truncU32())
+  frame.append(body)
+
+  val dec = tryDecodeBackendMsg(frame, 0u64)
+  when (dec) {
+    is DecodeResult.Frame -> {
+      val m = dec.msg.share()
+      when (m) {
+        is BackendMsg.DataRow ->
+          m.cols.len == 2u64 &&
+            m.cols[0u64] == PgCell.Val(b"hello") &&
+            m.cols[1u64] == PgCell.Null
+        else -> false
+      }
+    }
+    else -> false
+  }
+}
+
+law wire_parse_command_tag_rows():
+  parseCommandTagRows("INSERT 0 1") == 1u64 &&
+    parseCommandTagRows("UPDATE 42") == 42u64 &&
+    parseCommandTagRows("DELETE 0") == 0u64 &&
+    parseCommandTagRows("CREATE TABLE") == 0u64 &&
+    parseCommandTagRows("SELECT 17") == 17u64
+
+// ---- Crypto & SCRAM-SHA-256 (RFC 7677 / RFC 4231 / RFC 1321) ------------------------------
+
+// RFC 4231 Test Case 2: HMAC-SHA-256(key="Jefe", data="what do ya want for nothing?")
+// Expected hex: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+law rfc4231_hmac_sha256_tc2(): {
+  val mac = hmacSha256(b"Jefe", b"what do ya want for nothing?")
+  mac.len == 32u64 &&
+    mac[0u64] == 0x5bu8 &&
+    mac[1u64] == 0xdcu8 &&
+    mac[2u64] == 0xc1u8 &&
+    mac[3u64] == 0x46u8 &&
+    mac[30u64] == 0x38u8 &&
+    mac[31u64] == 0x43u8
+}
+
+// RFC 1321 MD5 test vectors
+law rfc1321_md5_vectors():
+  md5Hex(b"") == "d41d8cd98f00b204e9800998ecf8427e" &&
+    md5Hex(b"abc") == "900150983cd24fb0d6963f7d28e17f72" &&
+    md5Hex(b"message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+
+law pg_md5_password_prefix(): {
+  val pw = pgMd5Password("postgres", "secret", b"1234")
+  val b = pw.utf8
+  b.len == 35u64 && b[0u64] == 109u8 && b[1u64] == 100u8 && b[2u64] == 53u8
+}
+
+// Full official RFC 7677 Section 3 SCRAM-SHA-256 vector (4096 PBKDF2 iterations).
+// Run via native compiled C (`verifyRfc7677ScramVector()`) since 8192 SHA-256 rounds exceed
+// the Lean interpreter's 50M-step fuel cap.
+fun verifyRfc7677ScramVector(): Bool {
+  val st0 = ScramClientState("n=user,r=rOprNGfwEbeRWgbNEkqO", "rOprNGfwEbeRWgbNEkqO", Bytes())
+  val serverFirst = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+  val stepRes = scramStep(st0, "pencil", serverFirst)
+  when (stepRes) {
+    is Ok -> {
+      val stepped = stepRes.value.share()
+      val expectedFinal = b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+      val serverFinal = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+      val verRes = scramVerifyServerFinal(stepped.state, serverFinal)
+      val verOk = when (verRes) {
+        is Ok -> verRes.value
+        is Err -> false
+      }
+      stepped.clientFinal == expectedFinal && verOk
+    }
+    is Err -> false
+  }
+}
+
+// Fast SCRAM-SHA-256 end-to-end handshake law (runs in interpreter under fuel cap):
+// verifies client-first, server-first parsing, PBKDF2/ClientProof derivation,
+// and constant-time ServerSignature verification (including rejecting a tampered verifier).
+law scram_sha256_handshake_roundtrip(): {
+  val started = scramStartWithNonce("rOprNGfwEbeRWgbNEkqO")
+  val serverFirst = b"r=rOprNGfwEbeRWgbNEkqOserverpart,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=2"
+  val stepRes = scramStep(started.state, "pencil", serverFirst)
+  when (stepRes) {
+    is Ok -> {
+      val stepped = stepRes.value.share()
+      val expectedSigB64 = base64Encode(stepped.state.serverSignature)
+      val goodFinal = "v=$expectedSigB64"
+      val badFinal = "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      val okGood = when (scramVerifyServerFinal(stepped.state, goodFinal.utf8)) {
+        is Ok -> true
+        is Err -> false
+      }
+      val rejectsBad = when (scramVerifyServerFinal(stepped.state, badFinal.utf8)) {
+        is Ok -> false
+        is Err -> true
+      }
+      started.clientFirst == b"n,,n=,r=rOprNGfwEbeRWgbNEkqO" && okGood && rejectsBad
+    }
+    is Err -> false
+  }
+}
+
+law scram_ct_eq_reflexive(b: Bytes):
+  ctBytesEq(b, b)
+
+// ---- URL parser laws ----------------------------------------------------------------------
+
+law config_parse_full_url(): {
+  val r = parseUrl("postgres://alice:p%40ss@db.example.com:5433/appdb?sslmode=require&application_name=my_svc&connect_timeout=7")
+  when (r) {
+    is Ok ->
+      r.value.host == "db.example.com" &&
+        r.value.port == 5433u64 &&
+        r.value.user == "alice" &&
+        r.value.password == "p@ss" &&
+        r.value.database == "appdb" &&
+        r.value.sslMode == SslMode.Require &&
+        r.value.applicationName == "my_svc" &&
+        r.value.connectTimeoutMs == 7000u64
+    is Err -> false
+  }
+}
+
+law config_parse_ipv6_url(): {
+  val r = parseUrl("postgresql://bob@[::1]:55432/test?sslmode=disable")
+  when (r) {
+    is Ok ->
+      r.value.host == "::1" &&
+        r.value.port == 55432u64 &&
+        r.value.user == "bob" &&
+        r.value.database == "test" &&
+        r.value.sslMode == SslMode.Disable
+    is Err -> false
+  }
+}
+
+law config_parse_rejects_bad_scheme(): {
+  val r = parseUrl("mysql://localhost/db")
+  when (r) {
+    is Err -> true
+    is Ok -> false
+  }
+}
+
+// ---- Type codec & PgRow laws --------------------------------------------------------------
+
+law bytea_hex_roundtrip(b: Bytes): {
+  val enc = encodeByteaHex(b)
+  val dec = decodeByteaText(enc)
+  when (dec) {
+    is Ok -> dec.value == b
+    is Err -> false
+  }
+}
+
+law pgvalue_int8_roundtrip(x: I64): {
+  val enc = pgValueEncodeText(PgValue.Int8(x))
+  val dec = pgValueDecodeText(OID_INT8, enc)
+  when (dec) {
+    is Ok -> dec.value == PgValue.Int8(x)
+    is Err -> false
+  }
+}
+
+law pgvalue_int4_roundtrip(x: I32): {
+  val enc = pgValueEncodeText(PgValue.Int4(x))
+  val dec = pgValueDecodeText(OID_INT4, enc)
+  when (dec) {
+    is Ok -> dec.value == PgValue.Int4(x)
+    is Err -> false
+  }
+}
+
+law pgvalue_int2_roundtrip(x: I16): {
+  val enc = pgValueEncodeText(PgValue.Int2(x))
+  val dec = pgValueDecodeText(OID_INT2, enc)
+  when (dec) {
+    is Ok -> dec.value == PgValue.Int2(x)
+    is Err -> false
+  }
+}
+
+law pgvalue_bool_roundtrip(v: Bool): {
+  val enc = pgValueEncodeText(PgValue.Bool(v))
+  val dec = pgValueDecodeText(OID_BOOL, enc)
+  when (dec) {
+    is Ok -> dec.value == PgValue.Bool(v)
+    is Err -> false
+  }
+}
+
+law pgrow_typed_getters(): {
+  var cols = Buf<PgColumn>()
+  cols.push(PgColumn("id", OID_INT4, 0u16))
+  cols.push(PgColumn("name", OID_TEXT, 0u16))
+  cols.push(PgColumn("active", OID_BOOL, 0u16))
+  cols.push(PgColumn("note", OID_TEXT, 0u16))
+
+  var vals = Buf<PgCell>()
+  vals.push(PgCell.Val(b"42"))
+  vals.push(PgCell.Val(b"hero"))
+  vals.push(PgCell.Val(b"t"))
+  vals.push(PgCell.Null)
+
+  val row = PgRow(cols, vals)
+  val rId = row.getI32ByName("id")
+  val rName = row.getStrByName("name")
+  val rAct = row.getBoolByName("active")
+  val rNote = row.getStrOptByName("note")
+  val idOk = when (rId) { is Ok -> rId.value == 42i32; is Err -> false }
+  val nameOk = when (rName) { is Ok -> rName.value == "hero"; is Err -> false }
+  val actOk = when (rAct) { is Ok -> rAct.value; is Err -> false }
+  val noteOk = when (rNote) {
+    is Ok -> {
+      val v = rNote.value.share()
+      v == null
+    }
+    is Err -> false
+  }
+  idOk && nameOk && actOk && row.isNullByName("note") && noteOk
+}

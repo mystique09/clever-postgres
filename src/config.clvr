@@ -1,0 +1,290 @@
+package clever_postgres
+
+import std.strings.{parseU64, stringBuilder}
+
+// SSL negotiation mode (matches libpq / tokio-postgres semantics).
+@derive(Eq, Show)
+enum SslMode {
+  Disable,   // plain TCP only (no SSLRequest sent)
+  Prefer,    // try SSLRequest; fall back to plain TCP if server replies 'N'
+  Require,   // require TLS 1.3 upgrade; fail if server replies 'N'
+}
+
+// Connection configuration for a PostgreSQL client.
+data PgConfig(
+  val host: String,
+  val port: U64,
+  val user: String,
+  val password: String,
+  val database: String,
+  val applicationName: String,
+  val sslMode: SslMode,
+  val caAnchors: Buf<Bytes>,
+  val connectTimeoutMs: U64,
+  val queryTimeoutMs: U64
+)
+
+fun defaultPgConfig(): PgConfig =
+  PgConfig(
+    "127.0.0.1",
+    5432u64,
+    "postgres",
+    "",
+    "postgres",
+    "clever-postgres",
+    SslMode.Disable,
+    Buf<Bytes>(),
+    15000u64,
+    30000u64
+  )
+
+fun PgConfig.clone(&this): PgConfig =
+  PgConfig(
+    this.host.share(),
+    this.port,
+    this.user.share(),
+    this.password.share(),
+    this.database.share(),
+    this.applicationName.share(),
+    this.sslMode,
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.queryTimeoutMs
+  )
+
+// Builder-style helpers on PgConfig.
+fun PgConfig.withHost(this, host: String): PgConfig = this.copy(host = host)
+fun PgConfig.withPort(this, port: U64): PgConfig = this.copy(port = port)
+fun PgConfig.withUser(this, user: String): PgConfig = this.copy(user = user)
+fun PgConfig.withPassword(this, password: String): PgConfig = this.copy(password = password)
+fun PgConfig.withDatabase(this, database: String): PgConfig = this.copy(database = database)
+fun PgConfig.withApplicationName(this, name: String): PgConfig = this.copy(applicationName = name)
+fun PgConfig.withSslMode(this, mode: SslMode): PgConfig = this.copy(sslMode = mode)
+fun PgConfig.withCaAnchors(this, anchors: Buf<Bytes>): PgConfig = this.copy(caAnchors = anchors)
+fun PgConfig.withConnectTimeoutMs(this, ms: U64): PgConfig = this.copy(connectTimeoutMs = ms)
+fun PgConfig.withQueryTimeoutMs(this, ms: U64): PgConfig = this.copy(queryTimeoutMs = ms)
+
+private fun hexVal(c: U8): U8 {
+  if (c >= 48u8 && c <= 57u8) { return c - 48u8 }
+  if (c >= 65u8 && c <= 70u8) { return c - 55u8 }
+  if (c >= 97u8 && c <= 102u8) { return c - 87u8 }
+  255u8
+}
+
+// Percent-decode a URL component (`%XX` -> byte).
+fun urlPercentDecode(raw: &Bytes): Result<String, String> {
+  var out = Bytes.withCapacity(raw.len)
+  var i = 0u64
+  while (i < raw.len) decreases (raw.len - i) {
+    if (raw[i] == 37u8) {
+      if (i + 2u64 >= raw.len) { return Err("invalid percent-encoding in connection URL") }
+      val hi = hexVal(raw[i + 1u64])
+      val lo = hexVal(raw[i + 2u64])
+      if (hi == 255u8 || lo == 255u8) { return Err("invalid hex digit in percent-encoding") }
+      out.push((hi << 4) | lo)
+      i = i + 3u64
+    } else {
+      out.push(raw[i])
+      i = i + 1u64
+    }
+  }
+  val s = String.fromUtf8(out)
+  if (s == null) { return Err("URL component is not valid UTF-8") }
+  Ok(s)
+}
+
+private fun bytesStartsWith(b: &Bytes, prefix: &Bytes): Bool {
+  if (b.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (b[i] != prefix[i]) { return false }
+  }
+  true
+}
+
+private fun sliceBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  var out = Bytes.withCapacity(if (to > from) { to - from } else { 0u64 })
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+private fun findByteIn(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  to
+}
+
+private fun findLastByteIn(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var found = to
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { found = i }
+    i = i + 1u64
+  }
+  found
+}
+
+private fun parseSslModeStr(s: &String): Result<SslMode, String> {
+  if (s == "disable") { return Ok(SslMode.Disable) }
+  if (s == "prefer") { return Ok(SslMode.Prefer) }
+  if (s == "require" || s == "verify-ca" || s == "verify-full") { return Ok(SslMode.Require) }
+  Err("unsupported sslmode: $s")
+}
+
+// Parse a libpq PostgreSQL connection URL:
+//   postgres://[user[:password]@][host][:port][/database][?key=val&...]
+//   postgresql://...
+fun parseUrl(url: &String): Result<PgConfig, String> {
+  val b = url.utf8
+  var pos = 0u64
+  if (bytesStartsWith(b, b"postgres://")) {
+    pos = 11u64
+  } else if (bytesStartsWith(b, b"postgresql://")) {
+    pos = 13u64
+  } else {
+    return Err("connection URL must start with postgres:// or postgresql://")
+  }
+
+  // Split query string at '?'
+  val qIdx = findByteIn(b, pos, b.len, 63u8)
+  val pathStart = findByteIn(b, pos, qIdx, 47u8)
+  val authEnd = pathStart
+
+  var cfg = defaultPgConfig()
+
+  // Split userinfo@hostport using the last '@' in authority
+  val atIdx = findLastByteIn(b, pos, authEnd, 64u8)
+  var hostStart = pos
+  if (atIdx < authEnd) {
+    val colonIdx = findByteIn(b, pos, atIdx, 58u8)
+    val userRaw = sliceBytes(b, pos, colonIdx)
+    val user = urlPercentDecode(userRaw)?
+    if (user.utf8.len > 0u64) {
+      cfg = cfg.copy(user = user.share(), database = user)
+    }
+    if (colonIdx < atIdx) {
+      val passRaw = sliceBytes(b, colonIdx + 1u64, atIdx)
+      val pass = urlPercentDecode(passRaw)?
+      cfg = cfg.copy(password = pass)
+    }
+    hostStart = atIdx + 1u64
+  }
+
+  // Parse host[:port] (including bracketed IPv6 [::1]:5432)
+  if (hostStart < authEnd) {
+    if (b[hostStart] == 91u8) {
+      val closeBracket = findByteIn(b, hostStart + 1u64, authEnd, 93u8)
+      if (closeBracket >= authEnd) { return Err("unterminated IPv6 host bracket in URL") }
+      val hostStr = urlPercentDecode(sliceBytes(b, hostStart + 1u64, closeBracket))?
+      if (hostStr.utf8.len > 0u64) { cfg = cfg.copy(host = hostStr) }
+      if (closeBracket + 1u64 < authEnd) {
+        if (b[closeBracket + 1u64] != 58u8) { return Err("unexpected character after IPv6 host") }
+        val portStr = String.fromUtf8(sliceBytes(b, closeBracket + 2u64, authEnd)) ?: return Err("invalid port")
+        val p = when (parseU64(portStr, 10u32)) {
+          is Ok -> parseU64(portStr, 10u32).ok() ?: 0u64
+          is Err -> return Err("invalid port number: $portStr")
+        }
+        if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+        cfg = cfg.copy(port = p)
+      }
+    } else {
+      val colonIdx = findByteIn(b, hostStart, authEnd, 58u8)
+      if (colonIdx > hostStart) {
+        val hostStr = urlPercentDecode(sliceBytes(b, hostStart, colonIdx))?
+        if (hostStr.utf8.len > 0u64) { cfg = cfg.copy(host = hostStr) }
+      }
+      if (colonIdx < authEnd) {
+        val portRaw = sliceBytes(b, colonIdx + 1u64, authEnd)
+        if (portRaw.len > 0u64) {
+          val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+          val pr = parseU64(portStr, 10u32)
+          val p = when (pr) {
+            is Ok -> pr.value
+            is Err -> return Err("invalid port number: $portStr")
+          }
+          if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+          cfg = cfg.copy(port = p)
+        }
+      }
+    }
+  }
+
+  // Parse /database
+  if (pathStart < qIdx && pathStart + 1u64 < qIdx) {
+    val dbRaw = sliceBytes(b, pathStart + 1u64, qIdx)
+    val db = urlPercentDecode(dbRaw)?
+    if (db.utf8.len > 0u64) {
+      cfg = cfg.copy(database = db)
+    }
+  }
+
+  // Parse query parameters (?k=v&k2=v2)
+  if (qIdx < b.len) {
+    var qi = qIdx + 1u64
+    while (qi < b.len) decreases (b.len - qi) {
+      val amp = findByteIn(b, qi, b.len, 38u8)
+      val eq = findByteIn(b, qi, amp, 61u8)
+      if (eq < amp) {
+        val k = urlPercentDecode(sliceBytes(b, qi, eq))?
+        val v = urlPercentDecode(sliceBytes(b, eq + 1u64, amp))?
+        if (k == "sslmode") {
+          val mode = parseSslModeStr(v)?
+          cfg = cfg.copy(sslMode = mode)
+        } else if (k == "application_name") {
+          cfg = cfg.copy(applicationName = v)
+        } else if (k == "connect_timeout") {
+          val secs = when (parseU64(v, 10u32)) {
+            is Ok -> (parseU64(v, 10u32).ok() ?: 15u64)
+            is Err -> return Err("invalid connect_timeout: $v")
+          }
+          cfg = cfg.copy(connectTimeoutMs = secs * 1000u64)
+        } else if (k == "query_timeout_ms") {
+          val ms = when (parseU64(v, 10u32)) {
+            is Ok -> (parseU64(v, 10u32).ok() ?: 30000u64)
+            is Err -> return Err("invalid query_timeout_ms: $v")
+          }
+          cfg = cfg.copy(queryTimeoutMs = ms)
+        } else if (k == "user") {
+          cfg = cfg.copy(user = v)
+        } else if (k == "password") {
+          cfg = cfg.copy(password = v)
+        } else if (k == "dbname") {
+          cfg = cfg.copy(database = v)
+        } else if (k == "host") {
+          cfg = cfg.copy(host = v)
+        } else if (k == "port") {
+          val pr = parseU64(v, 10u32)
+          val p = when (pr) {
+            is Ok -> pr.value
+            is Err -> return Err("invalid port query param: $v")
+          }
+          if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+          cfg = cfg.copy(port = p)
+        }
+      }
+      qi = if (amp < b.len) { amp + 1u64 } else { b.len }
+    }
+  }
+
+  Ok(cfg)
+}
+
+// Format a PgConfig as a safe display string (password redacted).
+fun PgConfig.displaySafe(&this): String {
+  var sb = stringBuilder()
+  sb.add("postgres://")
+  sb.add(this.user)
+  sb.add("@")
+  sb.add(this.host)
+  sb.add(":")
+  sb.addU64(this.port)
+  sb.add("/")
+  sb.add(this.database)
+  sb.build()
+}

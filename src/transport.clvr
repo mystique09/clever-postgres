@@ -1,0 +1,356 @@
+package clever_postgres
+
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Unified PostgreSQL transport over `Net`:
+// - Plain TCP
+// - PostgreSQL SSLRequest ('S' reply) upgraded in-place on the same socket to TLS 1.3
+//   using CleverLang's sans-I/O `tls13` package (0 unsafe, 0 extern).
+
+private const PG_TLS_ERR: U64 = 18446744073709551360u64
+private const PG_TLS_IN_BUF: U64 = 65536u64
+private const PG_TLS_OUT_BUF: U64 = 20480u64
+private const PG_RX_CHUNK: U64 = 16384u64
+private const PG_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+data PgStream(
+  val h: U64,
+  val isTls: Bool,
+  val st: Bytes,
+  val wk: Bytes,
+  val ks: Array<Secret<U8>, 3072>,
+  val tlsIn: Bytes,
+  val tlsInPos: U64,
+  val tlsInLen: U64,
+  val tlsOut: Bytes,
+  val rxBuf: Bytes,
+  val rxPos: U64,
+  val err: String
+)
+
+fun pgStreamClosed(): PgStream =
+  PgStream(
+    0u64,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    "closed"
+  )
+
+fun PgStream.isOpen(&this): Bool = this.h != 0u64 && this.err.utf8.len == 0u64
+
+private fun pgSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+private fun pgTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= PG_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!pgSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private fun pgTlsHandshakeOnSocket(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<PgStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(PG_TLS_OUT_BUF)
+  var inb = Bytes.zeros(PG_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!pgTlsDrain(net, c, st, wk, out)) {
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= PG_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      pgTlsDrain(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(PgStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain) {
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= PG_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during handshake") }
+    pos = pos + used
+    if (!pgTlsDrain(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a TCP connection and negotiate PostgreSQL SSLRequest -> TLS 1.3 if configured.
+fun pgStreamOpen(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &PgConfig,
+  nowSecs: U64
+): Result<PgStream, String> {
+  val c = net.connectTimeout(cfg.host.utf8, cfg.port, cfg.connectTimeoutMs)
+  if (c == 0u64) {
+    return Err("cannot connect to ${cfg.host}:${cfg.port}")
+  }
+  net.setNoDelay(c, 1u64)
+
+  if (cfg.sslMode == SslMode.Disable) {
+    return Ok(PgStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  // Send 8-byte PostgreSQL SSLRequest and read 1-byte server reply ('S' or 'N').
+  val sslReq = encodeSslRequest()
+  if (!pgSendAllRaw(net, c, sslReq)) {
+    net.close(c)
+    return Err("failed sending SSLRequest to ${cfg.host}:${cfg.port}")
+  }
+  var reply = Bytes.zeros(1u64)
+  val rn = net.recvTimeout(c, reply, cfg.connectTimeoutMs)
+  if (rn != 1u64) {
+    net.close(c)
+    return Err("failed reading SSLRequest reply from ${cfg.host}:${cfg.port}")
+  }
+
+  if (reply[0u64] == 78u8) { // 'N' - server does not support SSL
+    if (cfg.sslMode == SslMode.Require) {
+      net.close(c)
+      return Err("PostgreSQL server refused SSL/TLS (replied 'N') while sslmode=require")
+    }
+    // SslMode.Prefer: continue on plain TCP
+    return Ok(PgStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  if (reply[0u64] != 83u8) { // not 'S'
+    net.close(c)
+    return Err("unexpected byte in SSLRequest reply: ${reply[0u64]}")
+  }
+
+  // Upgrade the same socket to TLS 1.3 against provided trust anchors.
+  if (cfg.caAnchors.len == 0u64) {
+    net.close(c)
+    return Err("sslmode requires TLS 1.3 but no CA trust anchors (caAnchors) were configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until cfg.caAnchors.len) {
+    val sock = if (i == 0u64) {
+      c
+    } else {
+      val c2 = net.connectTimeout(cfg.host.utf8, cfg.port, cfg.connectTimeoutMs)
+      if (c2 == 0u64) { return Err("cannot reconnect to ${cfg.host}:${cfg.port} for next CA anchor") }
+      net.setNoDelay(c2, 1u64)
+      if (!pgSendAllRaw(net, c2, sslReq)) { net.close(c2); return Err("SSLRequest resend failed") }
+      var rep2 = Bytes.zeros(1u64)
+      if (net.recvTimeout(c2, rep2, cfg.connectTimeoutMs) != 1u64 || rep2[0u64] != 83u8) {
+        net.close(c2)
+        return Err("server did not accept SSL on retry")
+      }
+      c2
+    }
+    val anchor = cfg.caAnchors[i].share()
+    val hs = pgTlsHandshakeOnSocket(net, rng, sock, cfg.host.utf8, anchor, nowSecs, cfg.connectTimeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(sock)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes over plain TCP or TLS 1.3.
+fun PgStream.writeAll(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val ok = pgSendAllRaw(net, this.h, payload)
+    if (!ok) {
+      this = this.copy(err = "write failed on TCP socket")
+      return Err("write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= PG_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!pgTlsDrain(net, this.h, st, wk, out)) { why = "TLS 1.3 socket send failed"; break }
+  }
+  this = PgStream(this.h, true, st, wk, ks, inb, this.tlsInPos, this.tlsInLen, out, rx, this.rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+// Receive up to `buf.len` plaintext bytes from the stream.
+private fun pgStreamRecvChunk(s0: &mut PgStream, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvTimeout(s0.h, buf, timeoutMs)
+    if (n == netAgain) { return Err("read timed out after ${timeoutMs}ms") }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "socket recv failed")
+      return Err("socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= PG_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= PG_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvTimeout(h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 read timed out"; break }
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= PG_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!pgTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = PgStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read and decode the next complete PostgreSQL v3 backend message.
+fun PgStream.readMsg(&mut this, net: &mut Net, timeoutMs: U64): Result<BackendMsg, String> {
+  var tmp = Bytes.zeros(PG_RX_CHUNK)
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeBackendMsg(this.rxBuf, this.rxPos)
+    when (dec) {
+      is DecodeResult.Frame -> {
+        val nextPos = dec.nextPos
+        if (nextPos >= this.rxBuf.len) {
+          this = this.copy(rxBuf = Bytes(), rxPos = 0u64)
+        } else if (nextPos >= PG_RX_COMPACT_THRESHOLD) {
+          val rem = this.rxBuf.sub(nextPos, this.rxBuf.len - nextPos).toBuf()
+          this = this.copy(rxBuf = rem, rxPos = 0u64)
+        } else {
+          this = this.copy(rxPos = nextPos)
+        }
+        return Ok(dec.msg.share())
+      }
+      is DecodeResult.ProtocolError -> {
+        this = this.copy(err = dec.reason.share())
+        return Err(dec.reason.share())
+      }
+      is DecodeResult.Incomplete -> {
+        val n = pgStreamRecvChunk(this, net, tmp, timeoutMs)?
+        var rx = this.rxBuf.share()
+        var pos = this.rxPos
+        this = this.copy(rxBuf = Bytes())
+        if (pos > 0u64 && pos >= rx.len) {
+          rx = Bytes()
+          pos = 0u64
+        }
+        rx.append(tmp.sub(0u64, n))
+        this = this.copy(rxBuf = rx, rxPos = pos)
+      }
+    }
+  }
+  Err("exceeded maximum frame read iterations")
+}
+
+// Gracefully close the transport (TLS close_notify + TCP close).
+fun PgStream.close(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    var ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) {
+      pgTlsDrain(net, this.h, st, wk, out)
+    }
+  }
+  net.close(this.h)
+  this = pgStreamClosed()
+}

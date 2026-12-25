@@ -1,0 +1,141 @@
+package clever_postgres
+
+// Lightweight PostgreSQL connection pool (`deadpool-postgres` / `bb8` style).
+// Manages idle healthy connections, enforces `maxSize`, rolls back dirty transactions on
+// release, and discards broken sockets automatically.
+
+data PgPoolConfig(
+  val pgConfig: PgConfig,
+  val maxSize: U64,
+  val testOnAcquire: Bool
+)
+
+fun defaultPoolConfig(cfg: PgConfig): PgPoolConfig =
+  PgPoolConfig(cfg, 16u64, false)
+
+fun PgPoolConfig.clone(&this): PgPoolConfig =
+  PgPoolConfig(this.pgConfig.clone(), this.maxSize, this.testOnAcquire)
+
+fun PgPoolConfig.withMaxSize(this, maxSize: U64): PgPoolConfig =
+  PgPoolConfig(this.pgConfig.clone(), if (maxSize == 0u64) { 1u64 } else { maxSize }, this.testOnAcquire)
+
+fun PgPoolConfig.withTestOnAcquire(this, test: Bool): PgPoolConfig =
+  PgPoolConfig(this.pgConfig.clone(), this.maxSize, test)
+
+data PgPool(
+  val config: PgPoolConfig,
+  val idle: Buf<PgClient>,
+  val checkedOut: U64
+)
+
+fun pgPoolNew(cfg: PgPoolConfig): PgPool =
+  PgPool(cfg, Buf<PgClient>(), 0u64)
+
+fun pgPoolFromUrl(url: &String, maxSize: U64): Result<PgPool, PgError> {
+  val parsed = parseUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(pgErr(PgErrorKind.Config, parsed.error.share()))
+  }
+  Ok(pgPoolNew(defaultPoolConfig(cfg).withMaxSize(maxSize)))
+}
+
+fun PgPool.idleCount(&this): U64 = this.idle.len
+fun PgPool.activeCount(&this): U64 = this.checkedOut
+fun PgPool.totalCount(&this): U64 = this.idle.len + this.checkedOut
+
+// Acquire a healthy connection from the pool, or establish a new one up to `maxSize`.
+fun PgPool.acquire(&mut this, net: &mut Net, rng: &mut Rng): Result<PgClient, PgError> {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val active = this.checkedOut
+  this = PgPool(poolCfg.clone(), Buf<PgClient>(), active)
+
+  while (idleBuf.len > 0u64) decreases (idleBuf.len) {
+    val popped = idleBuf.pop()
+    if (popped != null) {
+      var client = popped
+      if (client.isOpen() && client.txStatus == TX_IDLE) {
+        var healthy = true
+        if (poolCfg.testOnAcquire) {
+          val pr = client.ping(net)
+          healthy = when (pr) {
+            is Ok -> pr.value
+            is Err -> false
+          }
+        }
+        if (healthy) {
+          this = PgPool(poolCfg, idleBuf, active + 1u64)
+          return Ok(client)
+        }
+      }
+      client.close(net)
+    }
+  }
+
+  this = PgPool(poolCfg.clone(), idleBuf, active)
+
+  if (active >= poolCfg.maxSize) {
+    return Err(pgErr(PgErrorKind.Pool, "connection pool exhausted (maxSize=${poolCfg.maxSize})"))
+  }
+
+  val conn = pgConnect(net, rng, poolCfg.pgConfig)?
+  this = PgPool(poolCfg, this.idle.share(), active + 1u64)
+  Ok(conn)
+}
+
+// Return a connection to the pool. Dirty transactions are rolled back before reuse;
+// broken or excess connections are closed cleanly.
+fun PgPool.release(&mut this, net: &mut Net, clientIn: PgClient) {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val newActive = if (this.checkedOut > 0u64) { this.checkedOut - 1u64 } else { 0u64 }
+  this = PgPool(poolCfg.clone(), Buf<PgClient>(), newActive)
+
+  var client = clientIn
+  if (!client.isOpen()) {
+    client.close(net)
+    this = PgPool(poolCfg, idleBuf, newActive)
+    return
+  }
+
+  if (client.txStatus != TX_IDLE) {
+    val rb = client.rollback(net)
+    when (rb) {
+      is Ok -> {}
+      is Err -> {
+        client.close(net)
+        this = PgPool(poolCfg, idleBuf, newActive)
+        return
+      }
+    }
+  }
+
+  if (!client.isOpen() || client.txStatus != TX_IDLE) {
+    client.close(net)
+    this = PgPool(poolCfg, idleBuf, newActive)
+    return
+  }
+
+  if (idleBuf.len + newActive < poolCfg.maxSize) {
+    idleBuf.push(client)
+  } else {
+    client.close(net)
+  }
+  this = PgPool(poolCfg, idleBuf, newActive)
+}
+
+// Close all idle connections currently held by the pool.
+fun PgPool.closeAll(&mut this, net: &mut Net) {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val active = this.checkedOut
+  this = PgPool(poolCfg, Buf<PgClient>(), active)
+  while (idleBuf.len > 0u64) decreases (idleBuf.len) {
+    val popped = idleBuf.pop()
+    if (popped != null) {
+      var c = popped
+      c.close(net)
+    }
+  }
+}

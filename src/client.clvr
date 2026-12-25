@@ -1,0 +1,759 @@
+package clever_postgres
+
+import std.strings.stringBuilder
+
+// PostgreSQL Client API (tokio-postgres equivalent):
+// - Startup & authentication (Trust, Cleartext, MD5, SCRAM-SHA-256)
+// - Simple queries (`simpleQuery`, `batchExecute`)
+// - Extended parameterized queries (`query`, `queryOne`, `queryOpt`, `execute`)
+// - Named prepared statements (`prepare`, `queryPrepared`, `executePrepared`, `closeStatement`)
+// - Transactions & savepoints (`begin`, `beginIsolation`, `commit`, `rollback`, `savepoint`, ...)
+// - Query cancellation (`cancel`) & health checks (`ping`)
+
+// ---- Error types --------------------------------------------------------------------------
+
+@derive(Eq, Show)
+enum PgErrorKind {
+  Config,
+  Io,
+  Tls,
+  Auth,
+  Protocol,
+  Db,
+  Codec,
+  RowCount,
+  Closed,
+  Pool
+}
+
+data PgError(
+  val kind: PgErrorKind,
+  val message: String,
+  val db: PgErrorFields?
+)
+
+fun pgErr(kind: PgErrorKind, msg: String): PgError = PgError(kind, msg, null)
+
+fun pgDbErr(fields: PgErrorFields): PgError =
+  PgError(PgErrorKind.Db, fields.format(), fields)
+
+fun PgError.sqlState(&this): String {
+  val d = this.db.share()
+  if (d == null) { "" } else { d.code.share() }
+}
+
+fun PgError.format(&this): String = this.message.share()
+
+// ---- Result & Statement types -------------------------------------------------------------
+
+data PgQueryResult(
+  val columns: Buf<PgColumn>,
+  val rows: Buf<PgRow>,
+  val commandTag: String,
+  val rowsAffected: U64
+)
+
+data PgStatement(
+  val name: String,
+  val paramOids: Buf<U32>,
+  val columns: Buf<PgColumn>
+)
+
+@derive(Eq)
+data PgParamPair(val name: String, val value: String)
+
+// ---- PgClient -----------------------------------------------------------------------------
+
+data PgClient(
+  val stream: PgStream,
+  val config: PgConfig,
+  val pid: U32,
+  val secretKey: U32,
+  val txStatus: U8,
+  val nextStmtId: U64,
+  val serverParams: Buf<PgParamPair>,
+  val closed: Bool
+)
+
+fun PgClient.isOpen(&this): Bool = !this.closed && this.stream.isOpen()
+fun PgClient.inTransaction(&this): Bool = this.txStatus == TX_IN_TX
+fun PgClient.txFailed(&this): Bool = this.txStatus == TX_FAILED
+
+fun PgClient.serverParam(&this, name: &String): String? {
+  for (i in 0u64 until this.serverParams.len) {
+    if (this.serverParams[i].name == name) { return this.serverParams[i].value.share() }
+  }
+  null
+}
+
+private fun fieldsToColumns(fields: &Buf<PgFieldDesc>): Buf<PgColumn> {
+  var cols = Buf<PgColumn>()
+  for (i in 0u64 until fields.len) {
+    cols.push(PgColumn(fields[i].name.share(), fields[i].typeOid, fields[i].format))
+  }
+  cols
+}
+
+private fun hasSaslMech(mechs: &Buf<String>, target: &String): Bool {
+  for (i in 0u64 until mechs.len) {
+    if (mechs[i] == target) { return true }
+  }
+  false
+}
+
+private fun upsertServerParam(params: &mut Buf<PgParamPair>, name: String, value: String) {
+  for (i in 0u64 until params.len) {
+    if (params[i].name == name) {
+      params[i] = PgParamPair(name, value)
+      return
+    }
+  }
+  params.push(PgParamPair(name, value))
+}
+
+private fun streamWrite(stream: &mut PgStream, net: &mut Net, dataBytes: &Bytes): Result<Bool, PgError> {
+  val r = stream.writeAll(net, dataBytes)
+  when (r) {
+    is Ok -> Ok(true)
+    is Err -> Err(pgErr(PgErrorKind.Io, r.error.share()))
+  }
+}
+
+private fun streamRead(stream: &mut PgStream, net: &mut Net, timeoutMs: U64): Result<BackendMsg, PgError> {
+  val r = stream.readMsg(net, timeoutMs)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err(pgErr(PgErrorKind.Io, r.error.share()))
+  }
+}
+
+// Connect to PostgreSQL using a `PgConfig` and explicit Unix timestamp `nowSecs` for TLS cert checks.
+fun pgConnectAt(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &PgConfig,
+  nowSecs: U64
+): Result<PgClient, PgError> {
+  val opened = pgStreamOpen(net, rng, cfg, nowSecs)
+  var stream = when (opened) {
+    is Ok -> opened.value.share()
+    is Err -> {
+      val kind = if (cfg.sslMode == SslMode.Require) { PgErrorKind.Tls } else { PgErrorKind.Io }
+      return Err(pgErr(kind, opened.error.share()))
+    }
+  }
+
+  val dbName = if (cfg.database.utf8.len > 0u64) { cfg.database.share() } else { cfg.user.share() }
+  val startup = encodeStartup(cfg.user, dbName, cfg.applicationName)
+  val sent = streamWrite(stream, net, startup)
+  when (sent) {
+    is Ok -> {}
+    is Err -> { stream.close(net); return Err(sent.error.share()) }
+  }
+
+  var hasScram = false
+  var scramState = ScramClientState("", "", Bytes())
+  var scramVerified = false
+  var pid = 0u32
+  var secretKey = 0u32
+  var txStatus = TX_IDLE
+  var serverParams = Buf<PgParamPair>()
+
+  for (step in 0u64 until 10000u64) {
+    val mr = streamRead(stream, net, cfg.connectTimeoutMs)
+    val msg = when (mr) {
+      is Ok -> mr.value.share()
+      is Err -> { stream.close(net); return Err(mr.error.share()) }
+    }
+    when (msg) {
+      is BackendMsg.ErrorResponse -> {
+        stream.close(net)
+        return Err(pgDbErr(msg.err.clone()))
+      }
+      is BackendMsg.Auth -> {
+        val req = msg.req.share()
+        when (req) {
+          is AuthReq.Ok -> {
+            if (hasScram && !scramVerified) {
+              stream.close(net)
+              return Err(pgErr(PgErrorKind.Auth, "server sent AuthenticationOk without SCRAM server-final verification"))
+            }
+          }
+          is AuthReq.CleartextPassword -> {
+            val pwMsg = encodePassword(cfg.password)
+            val wr = streamWrite(stream, net, pwMsg)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.close(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.Md5Password -> {
+            val hashed = pgMd5Password(cfg.user, cfg.password, req.salt)
+            val pwMsg = encodePassword(hashed)
+            val wr = streamWrite(stream, net, pwMsg)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.close(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.Sasl -> {
+            if (!hasSaslMech(req.mechanisms, "SCRAM-SHA-256")) {
+              stream.close(net)
+              return Err(pgErr(PgErrorKind.Auth, "server did not offer SCRAM-SHA-256"))
+            }
+            var nonceBytes = Bytes.zeros(18u64)
+            rng.fill(nonceBytes)
+            val started = scramStart(nonceBytes)
+            hasScram = true
+            scramState = started.state.clone()
+            val saslInit = encodeSaslInitialResponse("SCRAM-SHA-256", started.clientFirst)
+            val wr = streamWrite(stream, net, saslInit)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.close(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.SaslContinue -> {
+            if (!hasScram) {
+              stream.close(net)
+              return Err(pgErr(PgErrorKind.Auth, "unexpected AuthenticationSASLContinue"))
+            }
+            val sr = scramStep(scramState, cfg.password, req.payload)
+            val stepped = when (sr) {
+              is Ok -> sr.value.share()
+              is Err -> { stream.close(net); return Err(pgErr(PgErrorKind.Auth, sr.error.share())) }
+            }
+            scramState = stepped.state.clone()
+            val saslResp = encodeSaslResponse(stepped.clientFinal)
+            val wr = streamWrite(stream, net, saslResp)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.close(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.SaslFinal -> {
+            if (!hasScram) {
+              stream.close(net)
+              return Err(pgErr(PgErrorKind.Auth, "unexpected AuthenticationSASLFinal"))
+            }
+            val vr = scramVerifyServerFinal(scramState, req.payload)
+            when (vr) {
+              is Ok -> { scramVerified = true }
+              is Err -> { stream.close(net); return Err(pgErr(PgErrorKind.Auth, vr.error.share())) }
+            }
+          }
+          is AuthReq.Unsupported -> {
+            stream.close(net)
+            return Err(pgErr(PgErrorKind.Auth, "unsupported PostgreSQL auth method code ${req.code}"))
+          }
+        }
+      }
+      is BackendMsg.ParameterStatus -> {
+        upsertServerParam(serverParams, msg.name.share(), msg.value.share())
+      }
+      is BackendMsg.BackendKeyData -> {
+        pid = msg.pid
+        secretKey = msg.secretKey
+      }
+      is BackendMsg.ReadyForQuery -> {
+        txStatus = msg.txStatus
+        return Ok(PgClient(stream, cfg.clone(), pid, secretKey, txStatus, 1u64, serverParams, false))
+      }
+      is BackendMsg.NoticeResponse -> {}
+      else -> {}
+    }
+  }
+
+  stream.close(net)
+  Err(pgErr(PgErrorKind.Protocol, "startup handshake did not reach ReadyForQuery"))
+}
+
+fun pgConnect(net: &mut Net, rng: &mut Rng, cfg: &PgConfig): Result<PgClient, PgError> =
+  pgConnectAt(net, rng, cfg, 0u64)
+
+fun pgConnectUrl(net: &mut Net, rng: &mut Rng, url: &String): Result<PgClient, PgError> {
+  val parsed = parseUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(pgErr(PgErrorKind.Config, parsed.error.share()))
+  }
+  pgConnectAt(net, rng, cfg, 0u64)
+}
+
+// ---- Internal stream helpers on PgClient --------------------------------------------------
+
+private fun clientWithStream(c: &PgClient, stream: PgStream, txStatus: U8, nextStmtId: U64, params: Buf<PgParamPair>, closed: Bool): PgClient =
+  PgClient(stream, c.config.clone(), c.pid, c.secretKey, txStatus, nextStmtId, params, closed)
+
+private fun clientSendWire(c: &mut PgClient, net: &mut Net, wireBytes: &Bytes): Result<Bool, PgError> {
+  if (!c.isOpen()) { return Err(pgErr(PgErrorKind.Closed, "PostgreSQL client is closed")) }
+  var st = c.stream.share()
+  val ps = c.serverParams.share()
+  c = clientWithStream(c, pgStreamClosed(), c.txStatus, c.nextStmtId, Buf<PgParamPair>(), c.closed)
+  val r = streamWrite(st, net, wireBytes)
+  c = clientWithStream(c, st, c.txStatus, c.nextStmtId, ps, c.closed)
+  r
+}
+
+private fun clientRecvWire(c: &mut PgClient, net: &mut Net): Result<BackendMsg, PgError> {
+  if (!c.isOpen()) { return Err(pgErr(PgErrorKind.Closed, "PostgreSQL client is closed")) }
+  val timeoutMs = c.config.queryTimeoutMs
+  var st = c.stream.share()
+  var ps = c.serverParams.share()
+  var tx = c.txStatus
+  c = clientWithStream(c, pgStreamClosed(), tx, c.nextStmtId, Buf<PgParamPair>(), c.closed)
+  val r = streamRead(st, net, timeoutMs)
+  when (r) {
+    is Ok -> {
+      val m = r.value.share()
+      when (m) {
+        is BackendMsg.ParameterStatus -> {
+          upsertServerParam(ps, m.name.share(), m.value.share())
+        }
+        is BackendMsg.ReadyForQuery -> {
+          tx = m.txStatus
+        }
+        else -> {}
+      }
+      c = clientWithStream(c, st, tx, c.nextStmtId, ps, c.closed)
+      Ok(m)
+    }
+    is Err -> {
+      c = clientWithStream(c, st, tx, c.nextStmtId, ps, c.closed)
+      Err(r.error.share())
+    }
+  }
+}
+
+// ---- Simple Query Protocol ----------------------------------------------------------------
+
+// Execute one or more semicolon-separated SQL statements using PostgreSQL Simple Query ('Q').
+fun PgClient.simpleQuery(&mut this, net: &mut Net, sql: &String): Result<Buf<PgQueryResult>, PgError> {
+  val wire = encodeSimpleQuery(sql)
+  clientSendWire(this, net, wire)?
+
+  var results = Buf<PgQueryResult>()
+  var curCols = Buf<PgColumn>()
+  var curRows = Buf<PgRow>()
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 10000000u64) {
+    val msg = clientRecvWire(this, net)?
+    when (msg) {
+      is BackendMsg.RowDescription -> {
+        curCols = fieldsToColumns(msg.fields)
+        curRows = Buf<PgRow>()
+      }
+      is BackendMsg.DataRow -> {
+        curRows.push(PgRow(curCols.share(), msg.cols.share()))
+      }
+      is BackendMsg.CommandComplete -> {
+        val tag = msg.tag.share()
+        val affected = parseCommandTagRows(tag)
+        results.push(PgQueryResult(curCols.share(), curRows.share(), tag, affected))
+        curCols = Buf<PgColumn>()
+        curRows = Buf<PgRow>()
+      }
+      is BackendMsg.EmptyQueryResponse -> {
+        results.push(PgQueryResult(Buf<PgColumn>(), Buf<PgRow>(), "", 0u64))
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(results)
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "simpleQuery did not receive ReadyForQuery"))
+}
+
+// Execute DDL / multi-statement SQL batch without returning rows (tokio-postgres `batch_execute`).
+fun PgClient.batchExecute(&mut this, net: &mut Net, sql: &String): Result<Bool, PgError> {
+  this.simpleQuery(net, sql)?
+  Ok(true)
+}
+
+// ---- Extended Parameterized Query Protocol ------------------------------------------------
+
+private data EncodedParams(
+  val oids: Buf<U32>,
+  val fmts: Buf<U16>,
+  val vals: Buf<PgCell>
+)
+
+private fun encodeParams(params: &Buf<PgValue>): EncodedParams {
+  var oids = Buf<U32>()
+  var fmts = Buf<U16>()
+  var vals = Buf<PgCell>()
+  for (i in 0u64 until params.len) {
+    oids.push(pgValueOid(params[i]))
+    fmts.push(0u16) // text parameter format
+    vals.push(pgValueEncodeText(params[i]))
+  }
+  EncodedParams(oids, fmts, vals)
+}
+
+// Pipeline Parse + Bind + Describe('P') + Execute + Sync in a single round-trip.
+fun PgClient.queryExtended(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgQueryResult, PgError> {
+  val ep = encodeParams(params)
+  var resFmts = Buf<U16>() // empty => all columns in text format
+
+  var batch = Bytes.withCapacity(128u64 + sql.utf8.len)
+  batch.append(encodeParse("", sql, ep.oids))
+  batch.append(encodeBind("", "", ep.fmts, ep.vals, resFmts))
+  batch.append(encodeDescribe(80u8, "")) // 'P' = portal
+  batch.append(encodeExecute("", 0u32))
+  batch.append(encodeSync())
+
+  clientSendWire(this, net, batch)?
+
+  var cols = Buf<PgColumn>()
+  var rows = Buf<PgRow>()
+  var tag = ""
+  var affected = 0u64
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 10000000u64) {
+    val msg = clientRecvWire(this, net)?
+    when (msg) {
+      is BackendMsg.RowDescription -> {
+        cols = fieldsToColumns(msg.fields)
+      }
+      is BackendMsg.DataRow -> {
+        rows.push(PgRow(cols.share(), msg.cols.share()))
+      }
+      is BackendMsg.CommandComplete -> {
+        tag = msg.tag.share()
+        affected = parseCommandTagRows(tag)
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(PgQueryResult(cols, rows, tag, affected))
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "extended query did not receive ReadyForQuery"))
+}
+
+// Run a parameterized query (`$1, $2, ...`) and return all result rows.
+fun PgClient.query(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<Buf<PgRow>, PgError> {
+  val res = this.queryExtended(net, sql, params)?
+  Ok(res.rows.share())
+}
+
+// Run a parameterized query and require exactly 1 row.
+fun PgClient.queryOne(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgRow, PgError> {
+  val rows = this.query(net, sql, params)?
+  if (rows.len != 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryOne expected 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
+// Run a parameterized query and return 0 or 1 row (error on >1 rows).
+fun PgClient.queryOpt(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgRow?, PgError> {
+  val rows = this.query(net, sql, params)?
+  if (rows.len == 0u64) { return Ok(null) }
+  if (rows.len > 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryOpt expected at most 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
+// Run a parameterized DML statement (`INSERT`/`UPDATE`/`DELETE`) and return affected row count.
+fun PgClient.execute(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<U64, PgError> {
+  val res = this.queryExtended(net, sql, params)?
+  Ok(res.rowsAffected)
+}
+
+// ---- Named Prepared Statements ------------------------------------------------------------
+
+// Prepare a reusable server-side statement (`Parse` + `Describe('S')` + `Sync`).
+fun PgClient.prepare(&mut this, net: &mut Net, sql: &String): Result<PgStatement, PgError> {
+  val id = this.nextStmtId
+  val st = this.stream.share()
+  val ps = this.serverParams.share()
+  this = clientWithStream(this, st, this.txStatus, id + 1u64, ps, this.closed)
+  var sb = stringBuilder()
+  sb.add("clv_s_")
+  sb.addU64(id)
+  val stmtName = sb.build()
+
+  val noOids = Buf<U32>()
+  var batch = Bytes.withCapacity(64u64 + sql.utf8.len)
+  batch.append(encodeParse(stmtName, sql, noOids))
+  batch.append(encodeDescribe(83u8, stmtName)) // 'S' = statement
+  batch.append(encodeSync())
+
+  clientSendWire(this, net, batch)?
+
+  var paramOids = Buf<U32>()
+  var cols = Buf<PgColumn>()
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 100000u64) {
+    val msg = clientRecvWire(this, net)?
+    when (msg) {
+      is BackendMsg.ParameterDescription -> {
+        paramOids = msg.oids.share()
+      }
+      is BackendMsg.RowDescription -> {
+        cols = fieldsToColumns(msg.fields)
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(PgStatement(stmtName, paramOids, cols))
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "prepare did not receive ReadyForQuery"))
+}
+
+// Execute a previously prepared `PgStatement` (`Bind` + `Execute` + `Sync`, no re-parse).
+fun PgClient.runPrepared(
+  &mut this,
+  net: &mut Net,
+  stmt: &PgStatement,
+  params: &Buf<PgValue>
+): Result<PgQueryResult, PgError> {
+  val ep = encodeParams(params)
+  var resFmts = Buf<U16>()
+
+  var batch = Bytes.withCapacity(64u64)
+  batch.append(encodeBind("", stmt.name, ep.fmts, ep.vals, resFmts))
+  batch.append(encodeExecute("", 0u32))
+  batch.append(encodeSync())
+
+  clientSendWire(this, net, batch)?
+
+  val cols = stmt.columns.share()
+  var rows = Buf<PgRow>()
+  var tag = ""
+  var affected = 0u64
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 10000000u64) {
+    val msg = clientRecvWire(this, net)?
+    when (msg) {
+      is BackendMsg.DataRow -> {
+        rows.push(PgRow(cols.share(), msg.cols.share()))
+      }
+      is BackendMsg.CommandComplete -> {
+        tag = msg.tag.share()
+        affected = parseCommandTagRows(tag)
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(PgQueryResult(cols, rows, tag, affected))
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "runPrepared did not receive ReadyForQuery"))
+}
+
+fun PgClient.queryPrepared(
+  &mut this,
+  net: &mut Net,
+  stmt: &PgStatement,
+  params: &Buf<PgValue>
+): Result<Buf<PgRow>, PgError> {
+  val res = this.runPrepared(net, stmt, params)?
+  Ok(res.rows.share())
+}
+
+fun PgClient.executePrepared(
+  &mut this,
+  net: &mut Net,
+  stmt: &PgStatement,
+  params: &Buf<PgValue>
+): Result<U64, PgError> {
+  val res = this.runPrepared(net, stmt, params)?
+  Ok(res.rowsAffected)
+}
+
+fun PgClient.closeStatement(&mut this, net: &mut Net, stmt: &PgStatement): Result<Bool, PgError> {
+  var batch = Bytes.withCapacity(32u64 + stmt.name.utf8.len)
+  batch.append(encodeClose(83u8, stmt.name))
+  batch.append(encodeSync())
+  clientSendWire(this, net, batch)?
+
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+  for (step in 0u64 until 10000u64) {
+    val msg = clientRecvWire(this, net)?
+    when (msg) {
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(true)
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "closeStatement did not receive ReadyForQuery"))
+}
+
+// ---- Transactions & Savepoints ------------------------------------------------------------
+
+private fun isSafeIdentifier(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 63u64) { return false }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    val ok = (c >= 97u8 && c <= 122u8) ||
+      (c >= 65u8 && c <= 90u8) ||
+      (c >= 48u8 && c <= 57u8) ||
+      c == 95u8
+    if (!ok) { return false }
+  }
+  true
+}
+
+fun PgClient.begin(&mut this, net: &mut Net): Result<Bool, PgError> {
+  this.batchExecute(net, "BEGIN")
+}
+
+fun PgClient.beginIsolation(&mut this, net: &mut Net, level: &String): Result<Bool, PgError> {
+  if (level != "READ UNCOMMITTED" && level != "READ COMMITTED" && level != "REPEATABLE READ" && level != "SERIALIZABLE") {
+    return Err(pgErr(PgErrorKind.Config, "invalid isolation level: $level"))
+  }
+  this.batchExecute(net, "BEGIN ISOLATION LEVEL $level")
+}
+
+fun PgClient.commit(&mut this, net: &mut Net): Result<Bool, PgError> {
+  this.batchExecute(net, "COMMIT")
+}
+
+fun PgClient.rollback(&mut this, net: &mut Net): Result<Bool, PgError> {
+  this.batchExecute(net, "ROLLBACK")
+}
+
+fun PgClient.savepoint(&mut this, net: &mut Net, name: &String): Result<Bool, PgError> {
+  if (!isSafeIdentifier(name)) {
+    return Err(pgErr(PgErrorKind.Config, "invalid savepoint identifier: $name"))
+  }
+  this.batchExecute(net, "SAVEPOINT $name")
+}
+
+fun PgClient.releaseSavepoint(&mut this, net: &mut Net, name: &String): Result<Bool, PgError> {
+  if (!isSafeIdentifier(name)) {
+    return Err(pgErr(PgErrorKind.Config, "invalid savepoint identifier: $name"))
+  }
+  this.batchExecute(net, "RELEASE SAVEPOINT $name")
+}
+
+fun PgClient.rollbackToSavepoint(&mut this, net: &mut Net, name: &String): Result<Bool, PgError> {
+  if (!isSafeIdentifier(name)) {
+    return Err(pgErr(PgErrorKind.Config, "invalid savepoint identifier: $name"))
+  }
+  this.batchExecute(net, "ROLLBACK TO SAVEPOINT $name")
+}
+
+// ---- Health, Cancellation & Close ---------------------------------------------------------
+
+// Lightweight health check (`SELECT 1` via extended protocol).
+fun PgClient.ping(&mut this, net: &mut Net): Result<Bool, PgError> {
+  val empty = Buf<PgValue>()
+  val r = this.queryOne(net, "SELECT 1", empty)?
+  val v = r.getI32(0u64)
+  when (v) {
+    is Ok -> Ok(v.value == 1i32)
+    is Err -> Err(pgErr(PgErrorKind.Codec, v.error.share()))
+  }
+}
+
+// Send an out-of-band PostgreSQL CancelRequest on a fresh TCP socket.
+fun PgClient.cancel(&this, net: &mut Net): Result<Bool, PgError> {
+  if (this.pid == 0u32) { return Err(pgErr(PgErrorKind.Protocol, "server did not provide BackendKeyData")) }
+  val c = net.connectTimeout(this.config.host.utf8, this.config.port, this.config.connectTimeoutMs)
+  if (c == 0u64) {
+    return Err(pgErr(PgErrorKind.Io, "cannot open cancel connection to ${this.config.host}:${this.config.port}"))
+  }
+  val req = encodeCancelRequest(this.pid, this.secretKey)
+  var put = 0u64
+  for (k in 0u64 until req.len + 1u64) {
+    if (put >= req.len) { break }
+    val n = net.send(c, req.sub(put, req.len - put))
+    if (n == 0u64 || n > req.len - put) {
+      net.close(c)
+      return Err(pgErr(PgErrorKind.Io, "failed sending CancelRequest"))
+    }
+    put = put + n
+  }
+  net.close(c)
+  Ok(true)
+}
+
+// Send Terminate ('X') and close the underlying TCP/TLS connection.
+fun PgClient.close(&mut this, net: &mut Net) {
+  if (this.closed) { return }
+  var st = this.stream.share()
+  val ps = this.serverParams.share()
+  this = clientWithStream(this, pgStreamClosed(), this.txStatus, this.nextStmtId, ps, true)
+  if (st.isOpen()) {
+    val term = encodeTerminate()
+    st.writeAll(net, term)
+  }
+  st.close(net)
+}
