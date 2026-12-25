@@ -288,3 +288,44 @@ fun PgConfig.displaySafe(&this): String {
   sb.add(this.database)
   sb.build()
 }
+
+// ---- Ergonomic PgClientBuilder ------------------------------------------------------------
+
+// Fluent builder for constructing a PgConfig, opening a PgClient, or building a PgPool.
+data PgClientBuilder(val config: PgConfig)
+
+// Entry point for fluent client/pool configuration:
+//   pgConfig().host("127.0.0.1").port(5432u64).user("postgres").password("pw").database("db").connect(net, rng)
+fun pgConfig(): PgClientBuilder = PgClientBuilder(defaultPgConfig())
+
+fun pgClientBuilder(): PgClientBuilder = PgClientBuilder(defaultPgConfig())
+
+fun PgConfig.toBuilder(&this): PgClientBuilder = PgClientBuilder(this.clone())
+
+fun PgClientBuilder.host(this, v: String): PgClientBuilder = PgClientBuilder(this.config.clone().withHost(v))
+fun PgClientBuilder.port(this, v: U64): PgClientBuilder = PgClientBuilder(this.config.clone().withPort(v))
+fun PgClientBuilder.user(this, v: String): PgClientBuilder = PgClientBuilder(this.config.clone().withUser(v))
+fun PgClientBuilder.password(this, v: String): PgClientBuilder = PgClientBuilder(this.config.clone().withPassword(v))
+fun PgClientBuilder.database(this, v: String): PgClientBuilder = PgClientBuilder(this.config.clone().withDatabase(v))
+fun PgClientBuilder.sslMode(this, mode: SslMode): PgClientBuilder = PgClientBuilder(this.config.clone().withSslMode(mode))
+fun PgClientBuilder.applicationName(this, name: String): PgClientBuilder = PgClientBuilder(this.config.clone().withApplicationName(name))
+fun PgClientBuilder.caAnchors(this, anchors: Buf<Bytes>): PgClientBuilder = PgClientBuilder(this.config.clone().withCaAnchors(anchors))
+fun PgClientBuilder.connectTimeoutMs(this, ms: U64): PgClientBuilder = PgClientBuilder(this.config.clone().withConnectTimeoutMs(ms))
+fun PgClientBuilder.queryTimeoutMs(this, ms: U64): PgClientBuilder = PgClientBuilder(this.config.clone().withQueryTimeoutMs(ms))
+
+fun PgClientBuilder.build(&this): PgConfig = this.config.clone()
+
+fun PgClientBuilder.connect(&this, net: &mut Net, rng: &mut Rng): Result<PgClient, PgError> =
+  pgConnect(net, rng, this.config)
+
+fun PgClientBuilder.connectAt(&this, net: &mut Net, rng: &mut Rng, nowSecs: U64): Result<PgClient, PgError> =
+  pgConnectAt(net, rng, this.config, nowSecs)
+
+fun PgClientBuilder.buildPool(&this, maxSize: U64): PgPool =
+  pgPoolNew(defaultPoolConfig(this.config.clone()).withMaxSize(maxSize))
+
+fun PgConfig.connect(&this, net: &mut Net, rng: &mut Rng): Result<PgClient, PgError> =
+  pgConnect(net, rng, this)
+
+fun PgConfig.buildPool(&this, maxSize: U64): PgPool =
+  pgPoolNew(defaultPoolConfig(this.clone()).withMaxSize(maxSize))

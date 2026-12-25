@@ -1,0 +1,788 @@
+package clever_postgres
+
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Non-blocking `suspend` async PostgreSQL transport, client, and PgQuery helpers built on
+// CleverLang's M:N coroutine reactor (`Net.connectAsync`, `Net.recvAsync`, `Net.sendAllAsync`).
+// Pure CleverLang: 0 unsafe, 0 extern.
+
+private const ASYNC_TLS_ERR: U64 = 18446744073709551360u64
+private const ASYNC_TLS_IN_BUF: U64 = 65536u64
+private const ASYNC_TLS_OUT_BUF: U64 = 20480u64
+private const ASYNC_RX_CHUNK: U64 = 16384u64
+private const ASYNC_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+// ---- Async Transport (PgStream) -----------------------------------------------------------
+
+private suspend fun pgTlsDrainAsync(
+  net: &mut Net,
+  c: U64,
+  st: &mut Bytes,
+  wk: &Bytes,
+  out: &mut Bytes
+): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= ASYNC_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (net.sendAllAsync(c, out.sub(0u64, n)) != n) { return false }
+  }
+  true
+}
+
+private suspend fun pgTlsHandshakeAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64
+): Result<PgStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(ASYNC_TLS_OUT_BUF)
+  var inb = Bytes.zeros(ASYNC_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!pgTlsDrainAsync(net, c, st, wk, out)) {
+    return Err("TLS 1.3 async connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= ASYNC_TLS_ERR) { return Err("TLS 1.3 engine error during async handshake") }
+    if ((s & 8u64) != 0u64) {
+      pgTlsDrainAsync(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 async handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(PgStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvAsync(c, inb)
+      if (n == 0u64 || n == fsFail) {
+        return Err("TLS 1.3 async handshake connection closed")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= ASYNC_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during async handshake") }
+    pos = pos + used
+    if (!pgTlsDrainAsync(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during async handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 async handshake stalled")
+    }
+  }
+  Err("TLS 1.3 async handshake did not complete")
+}
+
+// Open a non-blocking TCP connection asynchronously and negotiate PostgreSQL SSLRequest -> TLS 1.3.
+suspend fun pgStreamOpenAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &PgConfig,
+  nowSecs: U64
+): Result<PgStream, String> {
+  val c = net.connectAsync(cfg.host.utf8, cfg.port)
+  if (c == 0u64) {
+    return Err("cannot connect asynchronously to ${cfg.host}:${cfg.port}")
+  }
+  net.setNoDelay(c, 1u64)
+
+  if (cfg.sslMode == SslMode.Disable) {
+    return Ok(PgStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  val sslReq = encodeSslRequest()
+  if (net.sendAllAsync(c, sslReq) != sslReq.len) {
+    net.close(c)
+    return Err("failed sending SSLRequest asynchronously to ${cfg.host}:${cfg.port}")
+  }
+  var reply = Bytes.zeros(1u64)
+  val rn = net.recvAsync(c, reply)
+  if (rn != 1u64) {
+    net.close(c)
+    return Err("failed reading SSLRequest reply asynchronously from ${cfg.host}:${cfg.port}")
+  }
+
+  if (reply[0u64] == 78u8) { // 'N'
+    if (cfg.sslMode == SslMode.Require) {
+      net.close(c)
+      return Err("PostgreSQL server refused SSL/TLS (replied 'N') while sslmode=require")
+    }
+    return Ok(PgStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  if (reply[0u64] != 83u8) { // not 'S'
+    net.close(c)
+    return Err("unexpected byte in SSLRequest reply: ${reply[0u64]}")
+  }
+
+  if (cfg.caAnchors.len == 0u64) {
+    net.close(c)
+    return Err("sslmode requires TLS 1.3 but no CA trust anchors (caAnchors) were configured")
+  }
+
+  var lastErr = "TLS 1.3 async handshake failed"
+  for (i in 0u64 until cfg.caAnchors.len) {
+    val sock = if (i == 0u64) {
+      c
+    } else {
+      val c2 = net.connectAsync(cfg.host.utf8, cfg.port)
+      if (c2 == 0u64) { return Err("cannot reconnect asynchronously to ${cfg.host}:${cfg.port}") }
+      net.setNoDelay(c2, 1u64)
+      if (net.sendAllAsync(c2, sslReq) != sslReq.len) {
+        net.close(c2)
+        return Err("SSLRequest async resend failed")
+      }
+      var rep2 = Bytes.zeros(1u64)
+      if (net.recvAsync(c2, rep2) != 1u64 || rep2[0u64] != 83u8) {
+        net.close(c2)
+        return Err("server did not accept SSL on async retry")
+      }
+      c2
+    }
+    val anchor = cfg.caAnchors[i].share()
+    val hs = pgTlsHandshakeAsync(net, rng, sock, cfg.host.utf8, anchor, nowSecs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(sock)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes asynchronously over plain TCP or TLS 1.3.
+suspend fun PgStream.writeAllAsync(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val sent = net.sendAllAsync(this.h, payload)
+    if (sent != payload.len) {
+      this = this.copy(err = "async write failed on TCP socket")
+      return Err("async write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= ASYNC_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 async write error"; break }
+    put = put + w
+    if (!pgTlsDrainAsync(net, this.h, st, wk, out)) { why = "TLS 1.3 async socket send failed"; break }
+  }
+  this = PgStream(this.h, true, st, wk, ks, inb, this.tlsInPos, this.tlsInLen, out, rx, this.rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+private suspend fun pgStreamRecvChunkAsync(
+  s0: &mut PgStream,
+  net: &mut Net,
+  buf: &mut Bytes
+): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvAsync(s0.h, buf)
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "async socket recv failed")
+      return Err("async socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= ASYNC_TLS_ERR) { why = "TLS 1.3 async read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= ASYNC_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvAsync(h, inb)
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 async socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= ASYNC_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!pgTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 async send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 async read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = PgStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read and decode the next complete PostgreSQL v3 backend message asynchronously.
+suspend fun PgStream.readMsgAsync(&mut this, net: &mut Net): Result<BackendMsg, String> {
+  var tmp = Bytes.zeros(ASYNC_RX_CHUNK)
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeBackendMsg(this.rxBuf, this.rxPos)
+    when (dec) {
+      is DecodeResult.Frame -> {
+        val nextPos = dec.nextPos
+        if (nextPos >= this.rxBuf.len) {
+          this = this.copy(rxBuf = Bytes(), rxPos = 0u64)
+        } else if (nextPos >= ASYNC_RX_COMPACT_THRESHOLD) {
+          val rem = this.rxBuf.sub(nextPos, this.rxBuf.len - nextPos).toBuf()
+          this = this.copy(rxBuf = rem, rxPos = 0u64)
+        } else {
+          this = this.copy(rxPos = nextPos)
+        }
+        return Ok(dec.msg.share())
+      }
+      is DecodeResult.ProtocolError -> {
+        this = this.copy(err = dec.reason.share())
+        return Err(dec.reason.share())
+      }
+      is DecodeResult.Incomplete -> {
+        val n = pgStreamRecvChunkAsync(this, net, tmp)?
+        var rx = this.rxBuf.share()
+        var pos = this.rxPos
+        this = this.copy(rxBuf = Bytes())
+        if (pos > 0u64 && pos >= rx.len) {
+          rx = Bytes()
+          pos = 0u64
+        }
+        rx.append(tmp.sub(0u64, n))
+        this = this.copy(rxBuf = rx, rxPos = pos)
+      }
+    }
+  }
+  Err("exceeded maximum async frame read iterations")
+}
+
+// Gracefully close the transport asynchronously (TLS close_notify + TCP close).
+suspend fun PgStream.closeAsync(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    var ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) {
+      pgTlsDrainAsync(net, this.h, st, wk, out)
+    }
+  }
+  net.close(this.h)
+  this = pgStreamClosed()
+}
+
+// ---- Async Client Helpers -----------------------------------------------------------------
+
+private fun asyncFieldsToColumns(fields: &Buf<PgFieldDesc>): Buf<PgColumn> {
+  var cols = Buf<PgColumn>()
+  for (i in 0u64 until fields.len) {
+    cols.push(PgColumn(fields[i].name.share(), fields[i].typeOid, fields[i].format))
+  }
+  cols
+}
+
+private fun asyncHasSaslMech(mechs: &Buf<String>, target: &String): Bool {
+  for (i in 0u64 until mechs.len) {
+    if (mechs[i] == target) { return true }
+  }
+  false
+}
+
+private fun asyncUpsertServerParam(params: &mut Buf<PgParamPair>, name: String, value: String) {
+  for (i in 0u64 until params.len) {
+    if (params[i].name == name) {
+      params[i] = PgParamPair(name, value)
+      return
+    }
+  }
+  params.push(PgParamPair(name, value))
+}
+
+private fun asyncClientWithStream(
+  c: &PgClient,
+  stream: PgStream,
+  txStatus: U8,
+  nextStmtId: U64,
+  params: Buf<PgParamPair>,
+  closed: Bool
+): PgClient =
+  PgClient(stream, c.config.clone(), c.pid, c.secretKey, txStatus, nextStmtId, params, closed)
+
+private suspend fun streamWriteAsync(
+  stream: &mut PgStream,
+  net: &mut Net,
+  payload: &Bytes
+): Result<Bool, PgError> {
+  val r = stream.writeAllAsync(net, payload)
+  when (r) {
+    is Ok -> Ok(true)
+    is Err -> Err(pgErr(PgErrorKind.Io, r.error.share()))
+  }
+}
+
+private suspend fun streamReadAsync(
+  stream: &mut PgStream,
+  net: &mut Net
+): Result<BackendMsg, PgError> {
+  val r = stream.readMsgAsync(net)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err(pgErr(PgErrorKind.Io, r.error.share()))
+  }
+}
+
+private suspend fun clientSendWireAsync(
+  c: &mut PgClient,
+  net: &mut Net,
+  wireBytes: &Bytes
+): Result<Bool, PgError> {
+  if (!c.isOpen()) { return Err(pgErr(PgErrorKind.Closed, "PostgreSQL client is closed")) }
+  var st = c.stream.share()
+  val ps = c.serverParams.share()
+  c = asyncClientWithStream(c, pgStreamClosed(), c.txStatus, c.nextStmtId, Buf<PgParamPair>(), c.closed)
+  val r = streamWriteAsync(st, net, wireBytes)
+  c = asyncClientWithStream(c, st, c.txStatus, c.nextStmtId, ps, c.closed)
+  r
+}
+
+private suspend fun clientRecvWireAsync(
+  c: &mut PgClient,
+  net: &mut Net
+): Result<BackendMsg, PgError> {
+  if (!c.isOpen()) { return Err(pgErr(PgErrorKind.Closed, "PostgreSQL client is closed")) }
+  var st = c.stream.share()
+  var ps = c.serverParams.share()
+  var tx = c.txStatus
+  c = asyncClientWithStream(c, pgStreamClosed(), tx, c.nextStmtId, Buf<PgParamPair>(), c.closed)
+  val r = streamReadAsync(st, net)
+  when (r) {
+    is Ok -> {
+      val m = r.value.share()
+      when (m) {
+        is BackendMsg.ParameterStatus -> {
+          asyncUpsertServerParam(ps, m.name.share(), m.value.share())
+        }
+        is BackendMsg.ReadyForQuery -> {
+          tx = m.txStatus
+        }
+        else -> {}
+      }
+      c = asyncClientWithStream(c, st, tx, c.nextStmtId, ps, c.closed)
+      Ok(m)
+    }
+    is Err -> {
+      c = asyncClientWithStream(c, st, tx, c.nextStmtId, ps, c.closed)
+      Err(r.error.share())
+    }
+  }
+}
+
+// Connect asynchronously to PostgreSQL with explicit Unix timestamp `nowSecs` for TLS checks.
+suspend fun pgConnectAtAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &PgConfig,
+  nowSecs: U64
+): Result<PgClient, PgError> {
+  val opened = pgStreamOpenAsync(net, rng, cfg, nowSecs)
+  var stream = when (opened) {
+    is Ok -> opened.value.share()
+    is Err -> {
+      val kind = if (cfg.sslMode == SslMode.Require) { PgErrorKind.Tls } else { PgErrorKind.Io }
+      return Err(pgErr(kind, opened.error.share()))
+    }
+  }
+
+  val dbName = if (cfg.database.utf8.len > 0u64) { cfg.database.share() } else { cfg.user.share() }
+  val startup = encodeStartup(cfg.user, dbName, cfg.applicationName)
+  val sent = streamWriteAsync(stream, net, startup)
+  when (sent) {
+    is Ok -> {}
+    is Err -> { stream.closeAsync(net); return Err(sent.error.share()) }
+  }
+
+  var hasScram = false
+  var scramState = ScramClientState("", "", Bytes())
+  var scramVerified = false
+  var pid = 0u32
+  var secretKey = 0u32
+  var txStatus = TX_IDLE
+  var serverParams = Buf<PgParamPair>()
+
+  for (step in 0u64 until 10000u64) {
+    val mr = streamReadAsync(stream, net)
+    val msg = when (mr) {
+      is Ok -> mr.value.share()
+      is Err -> { stream.closeAsync(net); return Err(mr.error.share()) }
+    }
+    when (msg) {
+      is BackendMsg.ErrorResponse -> {
+        stream.closeAsync(net)
+        return Err(pgDbErr(msg.err.clone()))
+      }
+      is BackendMsg.Auth -> {
+        val req = msg.req.share()
+        when (req) {
+          is AuthReq.Ok -> {
+            if (hasScram && !scramVerified) {
+              stream.closeAsync(net)
+              return Err(pgErr(PgErrorKind.Auth, "server sent AuthenticationOk without SCRAM server-final verification"))
+            }
+          }
+          is AuthReq.CleartextPassword -> {
+            val pwMsg = encodePassword(cfg.password)
+            val wr = streamWriteAsync(stream, net, pwMsg)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.closeAsync(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.Md5Password -> {
+            val hashed = pgMd5Password(cfg.user, cfg.password, req.salt)
+            val pwMsg = encodePassword(hashed)
+            val wr = streamWriteAsync(stream, net, pwMsg)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.closeAsync(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.Sasl -> {
+            if (!asyncHasSaslMech(req.mechanisms, "SCRAM-SHA-256")) {
+              stream.closeAsync(net)
+              return Err(pgErr(PgErrorKind.Auth, "server did not offer SCRAM-SHA-256"))
+            }
+            var nonceBytes = Bytes.zeros(18u64)
+            rng.fill(nonceBytes)
+            val started = scramStart(nonceBytes)
+            hasScram = true
+            scramState = started.state.clone()
+            val saslInit = encodeSaslInitialResponse("SCRAM-SHA-256", started.clientFirst)
+            val wr = streamWriteAsync(stream, net, saslInit)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.closeAsync(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.SaslContinue -> {
+            if (!hasScram) {
+              stream.closeAsync(net)
+              return Err(pgErr(PgErrorKind.Auth, "unexpected AuthenticationSASLContinue"))
+            }
+            val sr = scramStep(scramState, cfg.password, req.payload)
+            val stepped = when (sr) {
+              is Ok -> sr.value.share()
+              is Err -> { stream.closeAsync(net); return Err(pgErr(PgErrorKind.Auth, sr.error.share())) }
+            }
+            scramState = stepped.state.clone()
+            val saslResp = encodeSaslResponse(stepped.clientFinal)
+            val wr = streamWriteAsync(stream, net, saslResp)
+            when (wr) {
+              is Ok -> {}
+              is Err -> { stream.closeAsync(net); return Err(wr.error.share()) }
+            }
+          }
+          is AuthReq.SaslFinal -> {
+            if (!hasScram) {
+              stream.closeAsync(net)
+              return Err(pgErr(PgErrorKind.Auth, "unexpected AuthenticationSASLFinal"))
+            }
+            val vr = scramVerifyServerFinal(scramState, req.payload)
+            when (vr) {
+              is Ok -> { scramVerified = true }
+              is Err -> { stream.closeAsync(net); return Err(pgErr(PgErrorKind.Auth, vr.error.share())) }
+            }
+          }
+          is AuthReq.Unsupported -> {
+            stream.closeAsync(net)
+            return Err(pgErr(PgErrorKind.Auth, "unsupported PostgreSQL auth method code ${req.code}"))
+          }
+        }
+      }
+      is BackendMsg.ParameterStatus -> {
+        asyncUpsertServerParam(serverParams, msg.name.share(), msg.value.share())
+      }
+      is BackendMsg.BackendKeyData -> {
+        pid = msg.pid
+        secretKey = msg.secretKey
+      }
+      is BackendMsg.ReadyForQuery -> {
+        txStatus = msg.txStatus
+        return Ok(PgClient(stream, cfg.clone(), pid, secretKey, txStatus, 1u64, serverParams, false))
+      }
+      is BackendMsg.NoticeResponse -> {}
+      else -> {}
+    }
+  }
+
+  stream.closeAsync(net)
+  Err(pgErr(PgErrorKind.Protocol, "async startup handshake did not reach ReadyForQuery"))
+}
+
+suspend fun pgConnectAsync(net: &mut Net, rng: &mut Rng, cfg: &PgConfig): Result<PgClient, PgError> =
+  pgConnectAtAsync(net, rng, cfg, 0u64)
+
+suspend fun pgConnectUrlAsync(net: &mut Net, rng: &mut Rng, url: &String): Result<PgClient, PgError> {
+  val parsed = parseUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(pgErr(PgErrorKind.Config, parsed.error.share()))
+  }
+  pgConnectAtAsync(net, rng, cfg, 0u64)
+}
+
+suspend fun PgClientBuilder.connectAsync(&this, net: &mut Net, rng: &mut Rng): Result<PgClient, PgError> =
+  pgConnectAsync(net, rng, this.config)
+
+// ---- Async Query & Execute Wrappers -------------------------------------------------------
+
+suspend fun PgClient.simpleQueryAsync(&mut this, net: &mut Net, sql: &String): Result<Buf<PgQueryResult>, PgError> {
+  val wire = encodeSimpleQuery(sql)
+  clientSendWireAsync(this, net, wire)?
+
+  var results = Buf<PgQueryResult>()
+  var curCols = Buf<PgColumn>()
+  var curRows = Buf<PgRow>()
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 10000000u64) {
+    val msg = clientRecvWireAsync(this, net)?
+    when (msg) {
+      is BackendMsg.RowDescription -> {
+        curCols = asyncFieldsToColumns(msg.fields)
+        curRows = Buf<PgRow>()
+      }
+      is BackendMsg.DataRow -> {
+        curRows.push(PgRow(curCols.share(), msg.cols.share()))
+      }
+      is BackendMsg.CommandComplete -> {
+        val tag = msg.tag.share()
+        val affected = parseCommandTagRows(tag)
+        results.push(PgQueryResult(curCols.share(), curRows.share(), tag, affected))
+        curCols = Buf<PgColumn>()
+        curRows = Buf<PgRow>()
+      }
+      is BackendMsg.EmptyQueryResponse -> {
+        results.push(PgQueryResult(Buf<PgColumn>(), Buf<PgRow>(), "", 0u64))
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(results)
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "simpleQueryAsync did not receive ReadyForQuery"))
+}
+
+suspend fun PgClient.batchExecuteAsync(&mut this, net: &mut Net, sql: &String): Result<Bool, PgError> {
+  this.simpleQueryAsync(net, sql)?
+  Ok(true)
+}
+
+private data AsyncEncodedParams(
+  val oids: Buf<U32>,
+  val fmts: Buf<U16>,
+  val vals: Buf<PgCell>
+)
+
+private fun asyncEncodeParams(params: &Buf<PgValue>): AsyncEncodedParams {
+  var oids = Buf<U32>()
+  var fmts = Buf<U16>()
+  var vals = Buf<PgCell>()
+  for (i in 0u64 until params.len) {
+    oids.push(pgValueOid(params[i]))
+    fmts.push(0u16)
+    vals.push(pgValueEncodeText(params[i]))
+  }
+  AsyncEncodedParams(oids, fmts, vals)
+}
+
+suspend fun PgClient.queryExtendedAsync(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgQueryResult, PgError> {
+  val ep = asyncEncodeParams(params)
+  var resFmts = Buf<U16>()
+
+  var batch = Bytes.withCapacity(128u64 + sql.utf8.len)
+  batch.append(encodeParse("", sql, ep.oids))
+  batch.append(encodeBind("", "", ep.fmts, ep.vals, resFmts))
+  batch.append(encodeDescribe(80u8, ""))
+  batch.append(encodeExecute("", 0u32))
+  batch.append(encodeSync())
+
+  clientSendWireAsync(this, net, batch)?
+
+  var cols = Buf<PgColumn>()
+  var rows = Buf<PgRow>()
+  var tag = ""
+  var affected = 0u64
+  var hasErr = false
+  var firstErr = pgErr(PgErrorKind.Protocol, "")
+
+  for (step in 0u64 until 10000000u64) {
+    val msg = clientRecvWireAsync(this, net)?
+    when (msg) {
+      is BackendMsg.RowDescription -> {
+        cols = asyncFieldsToColumns(msg.fields)
+      }
+      is BackendMsg.DataRow -> {
+        rows.push(PgRow(cols.share(), msg.cols.share()))
+      }
+      is BackendMsg.CommandComplete -> {
+        tag = msg.tag.share()
+        affected = parseCommandTagRows(tag)
+      }
+      is BackendMsg.ErrorResponse -> {
+        if (!hasErr) {
+          hasErr = true
+          firstErr = pgDbErr(msg.err.clone())
+        }
+      }
+      is BackendMsg.ReadyForQuery -> {
+        if (hasErr) { return Err(firstErr) }
+        return Ok(PgQueryResult(cols, rows, tag, affected))
+      }
+      else -> {}
+    }
+  }
+  Err(pgErr(PgErrorKind.Protocol, "queryExtendedAsync did not receive ReadyForQuery"))
+}
+
+suspend fun PgClient.queryAsync(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<Buf<PgRow>, PgError> {
+  val res = this.queryExtendedAsync(net, sql, params)?
+  Ok(res.rows.share())
+}
+
+suspend fun PgClient.queryOneAsync(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgRow, PgError> {
+  val rows = this.queryAsync(net, sql, params)?
+  if (rows.len != 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryOneAsync expected 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
+suspend fun PgClient.queryOptAsync(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<PgRow?, PgError> {
+  val rows = this.queryAsync(net, sql, params)?
+  if (rows.len == 0u64) { return Ok(null) }
+  if (rows.len > 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryOptAsync expected at most 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
+suspend fun PgClient.executeAsync(
+  &mut this,
+  net: &mut Net,
+  sql: &String,
+  params: &Buf<PgValue>
+): Result<U64, PgError> {
+  val res = this.queryExtendedAsync(net, sql, params)?
+  Ok(res.rowsAffected)
+}
+
+suspend fun PgClient.pingAsync(&mut this, net: &mut Net): Result<Bool, PgError> {
+  val empty = Buf<PgValue>()
+  val r = this.queryOneAsync(net, "SELECT 1", empty)?
+  val v = r.getI32(0u64)
+  when (v) {
+    is Ok -> Ok(v.value == 1i32)
+    is Err -> Err(pgErr(PgErrorKind.Codec, v.error.share()))
+  }
+}
+
+suspend fun PgClient.closeAsync(&mut this, net: &mut Net) {
+  if (this.closed) { return }
+  var st = this.stream.share()
+  val ps = this.serverParams.share()
+  this = asyncClientWithStream(this, pgStreamClosed(), this.txStatus, this.nextStmtId, ps, true)
+  if (st.isOpen()) {
+    val term = encodeTerminate()
+    st.writeAllAsync(net, term)
+  }
+  st.closeAsync(net)
+}
+
+// ---- Async Fluent PgQuery Terminals -------------------------------------------------------
+
+suspend fun PgQuery.fetchAllAsync(&this, client: &mut PgClient, net: &mut Net): Result<Buf<PgRow>, PgError> =
+  client.queryAsync(net, this.sql, this.params)
+
+suspend fun PgQuery.fetchOneAsync(&this, client: &mut PgClient, net: &mut Net): Result<PgRow, PgError> =
+  client.queryOneAsync(net, this.sql, this.params)
+
+suspend fun PgQuery.fetchOptAsync(&this, client: &mut PgClient, net: &mut Net): Result<PgRow?, PgError> =
+  client.queryOptAsync(net, this.sql, this.params)
+
+suspend fun PgQuery.executeAsync(&this, client: &mut PgClient, net: &mut Net): Result<U64, PgError> =
+  client.executeAsync(net, this.sql, this.params)

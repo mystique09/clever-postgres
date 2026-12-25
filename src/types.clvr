@@ -27,6 +27,16 @@ const OID_NUMERIC: U32 = 1700u32
 const OID_UUID: U32 = 2950u32
 const OID_JSONB: U32 = 3802u32
 
+// PostgreSQL 1D array type OIDs
+const OID_BOOL_ARR: U32 = 1000u32
+const OID_INT2_ARR: U32 = 1005u32
+const OID_INT4_ARR: U32 = 1007u32
+const OID_TEXT_ARR: U32 = 1009u32
+const OID_INT8_ARR: U32 = 1016u32
+const OID_FLOAT4_ARR: U32 = 1021u32
+const OID_FLOAT8_ARR: U32 = 1022u32
+const OID_UUID_ARR: U32 = 2951u32
+
 // ---- Bytea hex codec (\x...) --------------------------------------------------------------
 
 fun encodeByteaHex(b: &Bytes): Bytes {
@@ -460,4 +470,321 @@ fun PgRow.getBytesByName(&this, name: &String): Result<Bytes, String> {
 fun PgRow.getValueByName(&this, name: &String): Result<PgValue, String> {
   val idx = requireCol(this, name)?
   this.getValue(idx)
+}
+
+// ---- PostgreSQL 1D Array Text Codecs ------------------------------------------------------
+
+private fun pgArrayIsAsciiSpace(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+
+private fun pgArrayEqNullCi(b: &Bytes): Bool {
+  if (b.len != 4u64) { return false }
+  val c0 = b[0u64]
+  val c1 = b[1u64]
+  val c2 = b[2u64]
+  val c3 = b[3u64]
+  (c0 == 78u8 || c0 == 110u8) &&
+    (c1 == 85u8 || c1 == 117u8) &&
+    (c2 == 76u8 || c2 == 108u8) &&
+    (c3 == 76u8 || c3 == 108u8)
+}
+
+private fun pgArrayNeedsQuote(b: &Bytes): Bool {
+  if (b.len == 0u64) { return true }
+  if (pgArrayEqNullCi(b)) { return true }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 34u8 || c == 92u8 || c == 44u8 || c == 123u8 || c == 125u8 || pgArrayIsAsciiSpace(c)) {
+      return true
+    }
+  }
+  false
+}
+
+private fun pushPgArrayTextElem(out: &mut Buf<U8>, s: &String) {
+  val b = s.utf8
+  if (pgArrayNeedsQuote(b)) {
+    out.push(34u8)
+    for (i in 0u64 until b.len) {
+      val c = b[i]
+      if (c == 34u8 || c == 92u8) { out.push(92u8) }
+      out.push(c)
+    }
+    out.push(34u8)
+  } else {
+    out.append(b)
+  }
+}
+
+// Encode a 1D string array into PostgreSQL array text syntax `{...}`.
+// Properly quotes and escapes `"`, `\`, commas, braces, whitespace, empty strings, and `"NULL"`.
+fun encodePgTextArray(items: &Buf<String>): String {
+  var out = Bytes.withCapacity(2u64 + items.len * 8u64)
+  out.push(123u8) // '{'
+  for (i in 0u64 until items.len) {
+    if (i > 0u64) { out.push(44u8) } // ','
+    pushPgArrayTextElem(out, items[i])
+  }
+  out.push(125u8) // '}'
+  fromUtf8Lossy(out)
+}
+
+// Encode a 1D nullable string array into PostgreSQL array text syntax (`null` -> unquoted `NULL`).
+fun encodePgOptTextArray(items: &Buf<String?>): String {
+  var out = Bytes.withCapacity(2u64 + items.len * 8u64)
+  out.push(123u8)
+  for (i in 0u64 until items.len) {
+    if (i > 0u64) { out.push(44u8) }
+    val item = items[i].share()
+    if (item == null) {
+      out.append(b"NULL")
+    } else {
+      pushPgArrayTextElem(out, item)
+    }
+  }
+  out.push(125u8)
+  fromUtf8Lossy(out)
+}
+
+// Decode a PostgreSQL 1D array text literal `{...}` into nullable strings (`NULL` -> `null`).
+fun decodePgTextArray(raw: &String): Result<Buf<String?>, String> {
+  val b = raw.utf8
+  if (b.len < 2u64) { return Err("invalid PostgreSQL array literal: too short") }
+  var pos = 0u64
+
+  // Skip optional PostgreSQL explicit dimension bounds prefix e.g. `[1:3]=`
+  while (pos < b.len && b[pos] == 91u8) decreases (b.len - pos) {
+    pos = pos + 1u64
+    var foundClose = false
+    while (pos < b.len) decreases (b.len - pos) {
+      if (b[pos] == 93u8) {
+        pos = pos + 1u64
+        foundClose = true
+        break
+      }
+      pos = pos + 1u64
+    }
+    if (!foundClose) { return Err("unterminated dimension prefix in PostgreSQL array") }
+    if (pos < b.len && b[pos] == 61u8) {
+      pos = pos + 1u64
+      break
+    }
+  }
+
+  if (pos >= b.len || b[pos] != 123u8) {
+    return Err("PostgreSQL array literal must start with '{'")
+  }
+  pos = pos + 1u64
+
+  var out = Buf<String?>()
+  if (pos < b.len && b[pos] == 125u8) {
+    pos = pos + 1u64
+    if (pos != b.len) { return Err("unexpected trailing characters after '}'") }
+    return Ok(out)
+  }
+
+  while (pos < b.len) decreases (b.len - pos) {
+    while (pos < b.len && pgArrayIsAsciiSpace(b[pos])) decreases (b.len - pos) {
+      pos = pos + 1u64
+    }
+    if (pos >= b.len) { return Err("unterminated PostgreSQL array literal") }
+
+    if (b[pos] == 34u8) {
+      // Double-quoted element
+      pos = pos + 1u64
+      var elem = Bytes()
+      var closed = false
+      while (pos < b.len) decreases (b.len - pos) {
+        val c = b[pos]
+        if (c == 92u8) {
+          if (pos + 1u64 >= b.len) { return Err("unterminated escape sequence in quoted array element") }
+          elem.push(b[pos + 1u64])
+          pos = pos + 2u64
+        } else if (c == 34u8) {
+          pos = pos + 1u64
+          closed = true
+          break
+        } else {
+          elem.push(c)
+          pos = pos + 1u64
+        }
+      }
+      if (!closed) { return Err("unterminated quoted element in PostgreSQL array") }
+      out.push(fromUtf8Lossy(elem))
+
+      while (pos < b.len && pgArrayIsAsciiSpace(b[pos])) decreases (b.len - pos) {
+        pos = pos + 1u64
+      }
+      if (pos >= b.len) { return Err("unterminated PostgreSQL array literal") }
+      if (b[pos] == 44u8) {
+        pos = pos + 1u64
+        if (pos >= b.len || b[pos] == 125u8) { return Err("trailing comma in PostgreSQL array") }
+      } else if (b[pos] == 125u8) {
+        pos = pos + 1u64
+        if (pos != b.len) { return Err("unexpected trailing characters after '}'") }
+        return Ok(out)
+      } else {
+        return Err("expected ',' or '}' after quoted array element")
+      }
+    } else {
+      // Unquoted element
+      if (b[pos] == 123u8) { return Err("nested multi-dimensional arrays are not supported by 1D decoder") }
+      if (b[pos] == 44u8 || b[pos] == 125u8) { return Err("empty unquoted element in PostgreSQL array") }
+      var elem = Bytes()
+      var hadEscape = false
+      var lastNonSpace = 0u64
+      while (pos < b.len) decreases (b.len - pos) {
+        val c = b[pos]
+        if (c == 44u8 || c == 125u8) { break }
+        if (c == 34u8 || c == 123u8) { return Err("unexpected quote or brace in unquoted array element") }
+        if (c == 92u8) {
+          if (pos + 1u64 >= b.len) { return Err("unterminated escape sequence in unquoted array element") }
+          hadEscape = true
+          elem.push(b[pos + 1u64])
+          lastNonSpace = elem.len
+          pos = pos + 2u64
+        } else {
+          elem.push(c)
+          if (!pgArrayIsAsciiSpace(c)) { lastNonSpace = elem.len }
+          pos = pos + 1u64
+        }
+      }
+      if (lastNonSpace < elem.len) { elem.truncate(lastNonSpace) }
+      if (elem.len == 0u64) { return Err("empty unquoted element in PostgreSQL array") }
+      if (!hadEscape && pgArrayEqNullCi(elem)) {
+        out.push(null)
+      } else {
+        out.push(fromUtf8Lossy(elem))
+      }
+
+      if (pos >= b.len) { return Err("unterminated PostgreSQL array literal") }
+      if (b[pos] == 44u8) {
+        pos = pos + 1u64
+        if (pos >= b.len || b[pos] == 125u8) { return Err("trailing comma in PostgreSQL array") }
+      } else if (b[pos] == 125u8) {
+        pos = pos + 1u64
+        if (pos != b.len) { return Err("unexpected trailing characters after '}'") }
+        return Ok(out)
+      } else {
+        return Err("expected ',' or '}' in PostgreSQL array")
+      }
+    }
+  }
+  Err("unterminated PostgreSQL array literal")
+}
+
+// Encode a 1D `BIGINT[]` (`I64`) array into PostgreSQL text syntax.
+fun encodePgI64Array(items: &Buf<I64>): String {
+  var sb = stringBuilder()
+  sb.add("{")
+  for (i in 0u64 until items.len) {
+    if (i > 0u64) { sb.add(",") }
+    sb.addI64(items[i])
+  }
+  sb.add("}")
+  sb.build()
+}
+
+// Decode a PostgreSQL 1D `BIGINT[]` text literal into `Buf<I64>`.
+fun decodePgI64Array(raw: &String): Result<Buf<I64>, String> {
+  val elems = decodePgTextArray(raw)?
+  var out = Buf<I64>.withCapacity(elems.len)
+  for (i in 0u64 until elems.len) {
+    val s = elems[i].share() ?: return Err("i64 array element $i is NULL")
+    val r = parseI64(s, 10u32)
+    val n = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("i64 array element $i is not a valid integer: $s")
+    }
+    out.push(n)
+  }
+  Ok(out)
+}
+
+// Encode a 1D `INTEGER[]` (`I32`) array into PostgreSQL text syntax.
+fun encodePgI32Array(items: &Buf<I32>): String {
+  var sb = stringBuilder()
+  sb.add("{")
+  for (i in 0u64 until items.len) {
+    if (i > 0u64) { sb.add(",") }
+    sb.addI64(items[i].toI64())
+  }
+  sb.add("}")
+  sb.build()
+}
+
+// Decode a PostgreSQL 1D `INTEGER[]` text literal into `Buf<I32>`.
+fun decodePgI32Array(raw: &String): Result<Buf<I32>, String> {
+  val elems = decodePgTextArray(raw)?
+  var out = Buf<I32>.withCapacity(elems.len)
+  for (i in 0u64 until elems.len) {
+    val s = elems[i].share() ?: return Err("i32 array element $i is NULL")
+    val r = parseI64(s, 10u32)
+    val n = when (r) {
+      is Ok -> r.value
+      is Err -> return Err("i32 array element $i is not a valid integer: $s")
+    }
+    if (n < -2147483648i64 || n > 2147483647i64) {
+      return Err("i32 array element $i out of range: $n")
+    }
+    out.push(n.truncI32())
+  }
+  Ok(out)
+}
+
+// Convenience PgValue constructors for 1D PostgreSQL arrays.
+fun pgTextArrayVal(items: &Buf<String>): PgValue =
+  PgValue.Raw(OID_TEXT_ARR, encodePgTextArray(items).utf8)
+
+fun pgI64ArrayVal(items: &Buf<I64>): PgValue =
+  PgValue.Raw(OID_INT8_ARR, encodePgI64Array(items).utf8)
+
+fun pgI32ArrayVal(items: &Buf<I32>): PgValue =
+  PgValue.Raw(OID_INT4_ARR, encodePgI32Array(items).utf8)
+
+// ---- PgRow 1D array getters ---------------------------------------------------------------
+
+fun PgRow.getStrOptArray(&this, idx: U64): Result<Buf<String?>, String> {
+  val raw = this.getStr(idx)?
+  decodePgTextArray(raw)
+}
+
+fun PgRow.getStrArray(&this, idx: U64): Result<Buf<String>, String> {
+  val elems = this.getStrOptArray(idx)?
+  var out = Buf<String>.withCapacity(elems.len)
+  for (i in 0u64 until elems.len) {
+    val s = elems[i].share() ?: return Err("column $idx string array element $i is NULL")
+    out.push(s)
+  }
+  Ok(out)
+}
+
+fun PgRow.getI64Array(&this, idx: U64): Result<Buf<I64>, String> {
+  val raw = this.getStr(idx)?
+  decodePgI64Array(raw)
+}
+
+fun PgRow.getI32Array(&this, idx: U64): Result<Buf<I32>, String> {
+  val raw = this.getStr(idx)?
+  decodePgI32Array(raw)
+}
+
+fun PgRow.getStrOptArrayByName(&this, name: &String): Result<Buf<String?>, String> {
+  val idx = requireCol(this, name)?
+  this.getStrOptArray(idx)
+}
+
+fun PgRow.getStrArrayByName(&this, name: &String): Result<Buf<String>, String> {
+  val idx = requireCol(this, name)?
+  this.getStrArray(idx)
+}
+
+fun PgRow.getI64ArrayByName(&this, name: &String): Result<Buf<I64>, String> {
+  val idx = requireCol(this, name)?
+  this.getI64Array(idx)
+}
+
+fun PgRow.getI32ArrayByName(&this, name: &String): Result<Buf<I32>, String> {
+  val idx = requireCol(this, name)?
+  this.getI32Array(idx)
 }

@@ -617,6 +617,33 @@ fun PgClient.queryPrepared(
   Ok(res.rows.share())
 }
 
+fun PgClient.queryPreparedOne(
+  &mut this,
+  net: &mut Net,
+  stmt: &PgStatement,
+  params: &Buf<PgValue>
+): Result<PgRow, PgError> {
+  val rows = this.queryPrepared(net, stmt, params)?
+  if (rows.len != 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryPreparedOne expected 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
+fun PgClient.queryPreparedOpt(
+  &mut this,
+  net: &mut Net,
+  stmt: &PgStatement,
+  params: &Buf<PgValue>
+): Result<PgRow?, PgError> {
+  val rows = this.queryPrepared(net, stmt, params)?
+  if (rows.len == 0u64) { return Ok(null) }
+  if (rows.len > 1u64) {
+    return Err(pgErr(PgErrorKind.RowCount, "queryPreparedOpt expected at most 1 row, got ${rows.len}"))
+  }
+  Ok(rows[0u64].share())
+}
+
 fun PgClient.executePrepared(
   &mut this,
   net: &mut Net,

@@ -348,3 +348,375 @@ law pgrow_typed_getters(): {
   }
   idOk && nameOk && actOk && row.isNullByName("note") && noteOk
 }
+
+// ---- v0.2.0 Fluent PgQuery & PgBoundStatement laws ----------------------------------------
+
+law pgquery_fluent_bind_chain(): {
+  var tags = Buf<String>()
+  tags.push("alpha")
+  tags.push("a,b")
+  var bigs = Buf<I64>()
+  bigs.push(-10i64)
+  bigs.push(9000000000000i64)
+  var nums = Buf<I32>()
+  nums.push(1i32)
+  nums.push(2i32)
+
+  val noStr: String? = null
+  val someStr: String? = "present"
+  val noI32: I32? = null
+  val someI32: I32? = -5i32
+  val noI64: I64? = null
+  val someI64: I64? = 77i64
+
+  val q = pgQuery("SELECT \$1")
+    .bindNull()
+    .bindBool(true)
+    .bindI16(7i16)
+    .bindI32(42i32)
+    .bindI64(9000000000000i64)
+    .bindF32(1.5f32)
+    .bindF64(3.25)
+    .bindStr("ada")
+    .bindOptStr(noStr)
+    .bindOptStr(someStr)
+    .bindOptI32(noI32)
+    .bindOptI32(someI32)
+    .bindOptI64(noI64)
+    .bindOptI64(someI64)
+    .bindBytes(b"\xde\xad")
+    .bindJson("{}")
+    .bindJsonb("{\"a\":1}")
+    .bindUuid("550e8400-e29b-41d4-a716-446655440000")
+    .bindTimestamp("2026-01-01 00:00:00")
+    .bindTimestamptz("2026-01-01 00:00:00Z")
+    .bindStrArray(tags)
+    .bindI64Array(bigs)
+    .bindI32Array(nums)
+    .bind(PgValue.Int4(100i32))
+
+  q.sql == "SELECT \$1" &&
+    q.paramCount() == 24u64 &&
+    q.params[0u64] == PgValue.Null &&
+    q.params[1u64] == PgValue.Bool(true) &&
+    q.params[2u64] == PgValue.Int2(7i16) &&
+    q.params[3u64] == PgValue.Int4(42i32) &&
+    q.params[4u64] == PgValue.Int8(9000000000000i64) &&
+    q.params[5u64] == PgValue.Float4(1.5f32) &&
+    q.params[6u64] == PgValue.Float8(3.25) &&
+    q.params[7u64] == PgValue.Text("ada") &&
+    q.params[8u64] == PgValue.Null &&
+    q.params[9u64] == PgValue.Text("present") &&
+    q.params[10u64] == PgValue.Null &&
+    q.params[11u64] == PgValue.Int4(-5i32) &&
+    q.params[12u64] == PgValue.Null &&
+    q.params[13u64] == PgValue.Int8(77i64) &&
+    q.params[14u64] == PgValue.Bytea(b"\xde\xad") &&
+    q.params[15u64] == PgValue.Json("{}") &&
+    q.params[16u64] == PgValue.Jsonb("{\"a\":1}") &&
+    q.params[17u64] == PgValue.Uuid("550e8400-e29b-41d4-a716-446655440000") &&
+    q.params[18u64] == PgValue.Timestamp("2026-01-01 00:00:00") &&
+    q.params[19u64] == PgValue.Timestamptz("2026-01-01 00:00:00Z") &&
+    pgValueOid(q.params[20u64]) == OID_TEXT_ARR &&
+    pgValueOid(q.params[21u64]) == OID_INT8_ARR &&
+    pgValueOid(q.params[22u64]) == OID_INT4_ARR &&
+    q.params[23u64] == PgValue.Int4(100i32)
+}
+
+law pgquery_value_semantics_no_aliasing(): {
+  val base = pgQuery("SELECT \$1, \$2").bindI32(1i32)
+  val qA = base.share().bindStr("A")
+  val qB = base.share().bindStr("B")
+  base.paramCount() == 1u64 &&
+    qA.paramCount() == 2u64 &&
+    qB.paramCount() == 2u64 &&
+    qA.params[1u64] == PgValue.Text("A") &&
+    qB.params[1u64] == PgValue.Text("B")
+}
+
+law pgbound_statement_fluent_chain(): {
+  var oids = Buf<U32>()
+  oids.push(OID_INT4)
+  oids.push(OID_TEXT)
+  var cols = Buf<PgColumn>()
+  cols.push(PgColumn("title", OID_TEXT, 0u16))
+  val stmt = PgStatement("clv_s_1", oids, cols)
+  val noI64: I64? = null
+  val bound = stmt.bind().bindI32(9i32).bindStr("ok").bindOptI64(noI64)
+  bound.stmt.name == "clv_s_1" &&
+    bound.paramCount() == 3u64 &&
+    bound.params[0u64] == PgValue.Int4(9i32) &&
+    bound.params[1u64] == PgValue.Text("ok") &&
+    bound.params[2u64] == PgValue.Null
+}
+
+// ---- v0.2.0 PostgreSQL 1D Array Codec laws ------------------------------------------------
+
+law pg_array_text_empty_roundtrip(): {
+  val empty = Buf<String>()
+  val enc = encodePgTextArray(empty)
+  val dec = decodePgTextArray(enc)
+  val decOk = when (dec) {
+    is Ok -> dec.value.len == 0u64
+    is Err -> false
+  }
+  enc == "{}" && decOk
+}
+
+law pg_array_text_special_chars_roundtrip(): {
+  var items = Buf<String>()
+  items.push("plain")
+  items.push("hello world")
+  items.push(" lead")
+  items.push("trail ")
+  items.push("a,b,c")
+  items.push("quote \"here\"")
+  items.push("back\\slash")
+  items.push("{braces}")
+  items.push("")
+  items.push("NULL")
+  items.push("null")
+  items.push("line1\nline2\ttab")
+
+  val enc = encodePgTextArray(items)
+  val dec = decodePgTextArray(enc)
+  when (dec) {
+    is Ok -> {
+      val arr = dec.value.share()
+      if (arr.len != items.len) { false } else {
+        var allMatch = true
+        for (i in 0u64 until items.len) {
+          val v = arr[i].share()
+          if (v == null || v != items[i]) { allMatch = false }
+        }
+        allMatch
+      }
+    }
+    is Err -> false
+  }
+}
+
+law pg_array_text_null_and_quoted_null(): {
+  val dec = decodePgTextArray("{NULL,null,\"NULL\",\"\",plain}")
+  val ok1 = when (dec) {
+    is Ok -> {
+      val arr = dec.value.share()
+      val v0 = arr[0u64].share()
+      val v1 = arr[1u64].share()
+      val v2 = arr[2u64].share()
+      val v3 = arr[3u64].share()
+      val v4 = arr[4u64].share()
+      arr.len == 5u64 &&
+        v0 == null &&
+        v1 == null &&
+        v2 != null && v2 == "NULL" &&
+        v3 != null && v3 == "" &&
+        v4 != null && v4 == "plain"
+    }
+    is Err -> false
+  }
+  var optIn = Buf<String?>()
+  optIn.push(null)
+  optIn.push("NULL")
+  optIn.push("x,y")
+  val encOpt = encodePgOptTextArray(optIn)
+  val decOpt = decodePgTextArray(encOpt)
+  val ok2 = when (decOpt) {
+    is Ok -> {
+      val arr = decOpt.value.share()
+      val e0 = arr[0u64].share()
+      val e1 = arr[1u64].share()
+      val e2 = arr[2u64].share()
+      arr.len == 3u64 && e0 == null && e1 != null && e1 == "NULL" && e2 != null && e2 == "x,y"
+    }
+    is Err -> false
+  }
+  ok1 && ok2
+}
+
+law pg_array_text_dim_prefix(): {
+  val dec = decodePgTextArray("[1:2]={alpha,\"b,c\"}")
+  when (dec) {
+    is Ok -> {
+      val arr = dec.value.share()
+      val e0 = arr[0u64].share()
+      val e1 = arr[1u64].share()
+      arr.len == 2u64 && e0 != null && e0 == "alpha" && e1 != null && e1 == "b,c"
+    }
+    is Err -> false
+  }
+}
+
+law pg_array_text_rejects_malformed(): {
+  val r1 = decodePgTextArray("")
+  val r2 = decodePgTextArray("abc")
+  val r3 = decodePgTextArray("{a")
+  val r4 = decodePgTextArray("{a,}")
+  val r5 = decodePgTextArray("{,a}")
+  val r6 = decodePgTextArray("{\"unterminated}")
+  val r7 = decodePgTextArray("{{nested}}")
+  val b1 = when (r1) { is Err -> true; is Ok -> false }
+  val b2 = when (r2) { is Err -> true; is Ok -> false }
+  val b3 = when (r3) { is Err -> true; is Ok -> false }
+  val b4 = when (r4) { is Err -> true; is Ok -> false }
+  val b5 = when (r5) { is Err -> true; is Ok -> false }
+  val b6 = when (r6) { is Err -> true; is Ok -> false }
+  val b7 = when (r7) { is Err -> true; is Ok -> false }
+  b1 && b2 && b3 && b4 && b5 && b6 && b7
+}
+
+law pg_array_i64_roundtrip(a: I64, b: I64, c: I64): {
+  var items = Buf<I64>()
+  items.push(a)
+  items.push(b)
+  items.push(c)
+  val enc = encodePgI64Array(items)
+  val dec = decodePgI64Array(enc)
+  when (dec) {
+    is Ok ->
+      dec.value.len == 3u64 &&
+        dec.value[0u64] == a &&
+        dec.value[1u64] == b &&
+        dec.value[2u64] == c
+    is Err -> false
+  }
+}
+
+law pg_array_i32_roundtrip(a: I32, b: I32, c: I32): {
+  var items = Buf<I32>()
+  items.push(a)
+  items.push(b)
+  items.push(c)
+  val enc = encodePgI32Array(items)
+  val dec = decodePgI32Array(enc)
+  when (dec) {
+    is Ok ->
+      dec.value.len == 3u64 &&
+        dec.value[0u64] == a &&
+        dec.value[1u64] == b &&
+        dec.value[2u64] == c
+    is Err -> false
+  }
+}
+
+law pg_array_int_empty_and_rejects_null(): {
+  val e64 = decodePgI64Array("{}")
+  val e32 = decodePgI32Array("{}")
+  val n64 = decodePgI64Array("{1,NULL,3}")
+  val n32 = decodePgI32Array("{1,NULL,3}")
+  val o32 = decodePgI32Array("{3000000000}")
+  val okE64 = when (e64) { is Ok -> e64.value.len == 0u64; is Err -> false }
+  val okE32 = when (e32) { is Ok -> e32.value.len == 0u64; is Err -> false }
+  val rejN64 = when (n64) { is Err -> true; is Ok -> false }
+  val rejN32 = when (n32) { is Err -> true; is Ok -> false }
+  val rejO32 = when (o32) { is Err -> true; is Ok -> false }
+  okE64 && okE32 && rejN64 && rejN32 && rejO32
+}
+
+law pg_array_row_getters(): {
+  var cols = Buf<PgColumn>()
+  cols.push(PgColumn("tags", OID_TEXT_ARR, 0u16))
+  cols.push(PgColumn("bigs", OID_INT8_ARR, 0u16))
+  cols.push(PgColumn("nums", OID_INT4_ARR, 0u16))
+  cols.push(PgColumn("opt_tags", OID_TEXT_ARR, 0u16))
+
+  var vals = Buf<PgCell>()
+  vals.push(PgCell.Val(b"{rust,\"a,b\",\"NULL\"}"))
+  vals.push(PgCell.Val(b"{-5,0,9000000000000}"))
+  vals.push(PgCell.Val(b"{10,-20,30}"))
+  vals.push(PgCell.Val(b"{x,NULL,\"NULL\"}"))
+
+  val row = PgRow(cols, vals)
+  val rTags = row.getStrArrayByName("tags")
+  val rBigs = row.getI64ArrayByName("bigs")
+  val rNums = row.getI32ArrayByName("nums")
+  val rOpt = row.getStrOptArrayByName("opt_tags")
+
+  val okTags = when (rTags) {
+    is Ok -> rTags.value.len == 3u64 && rTags.value[0u64] == "rust" && rTags.value[1u64] == "a,b" && rTags.value[2u64] == "NULL"
+    is Err -> false
+  }
+  val okBigs = when (rBigs) {
+    is Ok -> rBigs.value.len == 3u64 && rBigs.value[0u64] == -5i64 && rBigs.value[2u64] == 9000000000000i64
+    is Err -> false
+  }
+  val okNums = when (rNums) {
+    is Ok -> rNums.value.len == 3u64 && rNums.value[0u64] == 10i32 && rNums.value[1u64] == -20i32 && rNums.value[2u64] == 30i32
+    is Err -> false
+  }
+  val okOpt = when (rOpt) {
+    is Ok -> {
+      val a = rOpt.value.share()
+      val e0 = a[0u64].share()
+      val e1 = a[1u64].share()
+      val e2 = a[2u64].share()
+      a.len == 3u64 && e0 != null && e0 == "x" && e1 == null && e2 != null && e2 == "NULL"
+    }
+    is Err -> false
+  }
+  okTags && okBigs && okNums && okOpt
+}
+
+// ---- v0.2.0 PgClientBuilder & PgPoolBuilder laws ------------------------------------------
+
+law config_client_builder_chain(): {
+  val b = pgConfig()
+    .host("db.internal")
+    .port(5433u64)
+    .user("appuser")
+    .password("s3cr3t")
+    .database("prod")
+    .sslMode(SslMode.Require)
+    .applicationName("billing")
+    .connectTimeoutMs(5000u64)
+    .queryTimeoutMs(12000u64)
+
+  val cfg = b.build()
+  val pool = b.buildPool(8u64)
+
+  cfg.host == "db.internal" &&
+    cfg.port == 5433u64 &&
+    cfg.user == "appuser" &&
+    cfg.password == "s3cr3t" &&
+    cfg.database == "prod" &&
+    cfg.sslMode == SslMode.Require &&
+    cfg.applicationName == "billing" &&
+    cfg.connectTimeoutMs == 5000u64 &&
+    cfg.queryTimeoutMs == 12000u64 &&
+    pool.config.maxSize == 8u64 &&
+    pool.config.pgConfig.database == "prod"
+}
+
+law pool_builder_valid_and_invalid_url(): {
+  val okRes = pgPoolBuilder("postgres://alice:pw@127.0.0.1:5433/appdb?sslmode=disable")
+    .maxSize(12u64)
+    .testOnAcquire(true)
+    .applicationName("pool_svc")
+    .build()
+  val ok1 = when (okRes) {
+    is Ok -> {
+      val p = okRes.value.share()
+      p.config.maxSize == 12u64 &&
+        p.config.testOnAcquire &&
+        p.config.pgConfig.host == "127.0.0.1" &&
+        p.config.pgConfig.port == 5433u64 &&
+        p.config.pgConfig.user == "alice" &&
+        p.config.pgConfig.database == "appdb" &&
+        p.config.pgConfig.applicationName == "pool_svc"
+    }
+    is Err -> false
+  }
+
+  val clampedRes = pgPoolBuilder("postgres://u@127.0.0.1/db").maxSize(0u64).build()
+  val okClamp = when (clampedRes) {
+    is Ok -> clampedRes.value.config.maxSize == 1u64
+    is Err -> false
+  }
+
+  val badRes = pgPoolBuilder("http://not-postgres/db").maxSize(4u64).testOnAcquire(true).build()
+  val okBad = when (badRes) {
+    is Err -> badRes.error.kind == PgErrorKind.Config
+    is Ok -> false
+  }
+  ok1 && okClamp && okBad
+}

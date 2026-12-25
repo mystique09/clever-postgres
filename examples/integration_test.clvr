@@ -261,6 +261,256 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   }
   pass(out, "PgPool acquire/release + warm reuse (same PID) + dirty-tx auto-rollback")
 
+  // ---- v0.2.0 Ergonomics, Fluent Builders & 1D Array Roundtrips ---------------------------
+
+  // 10. Fluent pgConfig().connect(net, rng) + pgQuery(...).bind*().execute/fetchOne + TEXT[]/BIGINT[]/INT[]
+  val parsedCfgRes = parseUrl(url)
+  val parsedCfg = when (parsedCfgRes) {
+    is Ok -> parsedCfgRes.value.clone()
+    is Err -> return fail(out, "parseUrl failed: ${parsedCfgRes.error}")
+  }
+  val bClientRes = pgConfig()
+    .host(parsedCfg.host.share())
+    .port(parsedCfg.port)
+    .user(parsedCfg.user.share())
+    .password(parsedCfg.password.share())
+    .database(parsedCfg.database.share())
+    .sslMode(SslMode.Disable)
+    .applicationName("clever_pg_v02_itest")
+    .connect(net, rng)
+  var v2Client = when (bClientRes) {
+    is Ok -> bClientRes.value.share()
+    is Err -> return fail(out, "pgConfig().connect failed: ${bClientRes.error.format()}")
+  }
+  val appName = v2Client.serverParam("application_name") ?: ""
+  if (appName != "clever_pg_v02_itest") {
+    v2Client.close(net)
+    return fail(out, "pgConfig().applicationName not applied (got '$appName')")
+  }
+  pass(out, "pgConfig() fluent builder .connect(net, rng)")
+
+  val ddlV2 = "DROP TABLE IF EXISTS clever_pg_v2_items; CREATE TABLE clever_pg_v2_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, tags TEXT[] NOT NULL, scores BIGINT[] NOT NULL, nums INTEGER[] NOT NULL, opt_note TEXT);"
+  val ddlV2Res = v2Client.batchExecute(net, ddlV2)
+  when (ddlV2Res) {
+    is Ok -> {}
+    is Err -> { v2Client.close(net); return fail(out, "v2 DDL failed: ${ddlV2Res.error.format()}") }
+  }
+
+  var tags = Buf<String>()
+  tags.push("clever")
+  tags.push("a,b")
+  tags.push("quote \"here\"")
+  tags.push("back\\slash")
+  tags.push("hello world")
+  tags.push("")
+  tags.push("NULL")
+  tags.push("{braces}")
+
+  var scores = Buf<I64>()
+  scores.push(-9000000000000i64)
+  scores.push(0i64)
+  scores.push(9000000000000i64)
+
+  var nums = Buf<I32>()
+  nums.push(-42i32)
+  nums.push(7i32)
+  nums.push(2147483647i32)
+
+  val someNote: String? = "fluent-ok"
+  val insV2 = pgQuery("INSERT INTO clever_pg_v2_items (id, label, tags, scores, nums, opt_note) VALUES (\$1, \$2, \$3, \$4, \$5, \$6)")
+    .bindI32(1i32)
+    .bindStr("ArrayRow")
+    .bindStrArray(tags)
+    .bindI64Array(scores)
+    .bindI32Array(nums)
+    .bindOptStr(someNote)
+    .execute(v2Client, net)
+  val insV2Count = when (insV2) {
+    is Ok -> insV2.value
+    is Err -> { v2Client.close(net); return fail(out, "pgQuery INSERT failed: ${insV2.error.format()}") }
+  }
+  if (insV2Count != 1u64) { v2Client.close(net); return fail(out, "expected 1 inserted row in v2 table") }
+
+  // Also insert an empty-array row with NULL opt_note
+  val emptyTags = Buf<String>()
+  val emptyScores = Buf<I64>()
+  val emptyNums = Buf<I32>()
+  val noNote: String? = null
+  val insEmpty = pgQuery("INSERT INTO clever_pg_v2_items (id, label, tags, scores, nums, opt_note) VALUES (\$1, \$2, \$3, \$4, \$5, \$6)")
+    .bindI32(2i32)
+    .bindStr("EmptyArrays")
+    .bindStrArray(emptyTags)
+    .bindI64Array(emptyScores)
+    .bindI32Array(emptyNums)
+    .bindOptStr(noNote)
+    .execute(v2Client, net)
+  when (insEmpty) {
+    is Ok -> {}
+    is Err -> { v2Client.close(net); return fail(out, "pgQuery empty-array INSERT failed: ${insEmpty.error.format()}") }
+  }
+
+  val fetchRowRes = pgQuery("SELECT id, label, tags, scores, nums, opt_note, array_length(tags, 1) AS tlen, tags[3] AS t3, scores[3] AS s3 FROM clever_pg_v2_items WHERE id = \$1")
+    .bindI32(1i32)
+    .fetchOne(v2Client, net)
+  val fRow = when (fetchRowRes) {
+    is Ok -> fetchRowRes.value.share()
+    is Err -> { v2Client.close(net); return fail(out, "pgQuery.fetchOne failed: ${fetchRowRes.error.format()}") }
+  }
+
+  val gotTagsRes = fRow.getStrArrayByName("tags")
+  val gotScoresRes = fRow.getI64ArrayByName("scores")
+  val gotNumsRes = fRow.getI32ArrayByName("nums")
+  val gotNoteRes = fRow.getStrOptByName("opt_note")
+  val gotTlenRes = fRow.getI32ByName("tlen")
+  val gotT3Res = fRow.getStrByName("t3")
+  val gotS3Res = fRow.getI64ByName("s3")
+
+  val tagsMatch = when (gotTagsRes) {
+    is Ok -> {
+      val a = gotTagsRes.value.share()
+      if (a.len != tags.len) { false } else {
+        var m = true
+        for (i in 0u64 until tags.len) {
+          if (a[i] != tags[i]) { m = false }
+        }
+        m
+      }
+    }
+    is Err -> false
+  }
+  val scoresMatch = when (gotScoresRes) {
+    is Ok -> {
+      val a = gotScoresRes.value.share()
+      a.len == 3u64 && a[0u64] == -9000000000000i64 && a[1u64] == 0i64 && a[2u64] == 9000000000000i64
+    }
+    is Err -> false
+  }
+  val numsMatch = when (gotNumsRes) {
+    is Ok -> {
+      val a = gotNumsRes.value.share()
+      a.len == 3u64 && a[0u64] == -42i32 && a[1u64] == 7i32 && a[2u64] == 2147483647i32
+    }
+    is Err -> false
+  }
+  val noteMatch = when (gotNoteRes) {
+    is Ok -> { val v = gotNoteRes.value.share(); v != null && v == "fluent-ok" }
+    is Err -> false
+  }
+  val pgSideMatch =
+    (when (gotTlenRes) { is Ok -> gotTlenRes.value == 8i32; is Err -> false }) &&
+    (when (gotT3Res) { is Ok -> gotT3Res.value == "quote \"here\""; is Err -> false }) &&
+    (when (gotS3Res) { is Ok -> gotS3Res.value == 9000000000000i64; is Err -> false })
+
+  if (!tagsMatch || !scoresMatch || !numsMatch || !noteMatch || !pgSideMatch) {
+    v2Client.close(net)
+    return fail(out, "TEXT[]/BIGINT[]/INT[] roundtrip mismatch")
+  }
+
+  // Verify empty arrays & SQL NULL element in TEXT[]
+  val emptyRowRes = pgQuery("SELECT tags, scores, nums, opt_note FROM clever_pg_v2_items WHERE id = \$1")
+    .bindI32(2i32)
+    .fetchOne(v2Client, net)
+  val eRow = when (emptyRowRes) {
+    is Ok -> emptyRowRes.value.share()
+    is Err -> { v2Client.close(net); return fail(out, "empty-array fetchOne failed") }
+  }
+  val eTagsOk = when (eRow.getStrArray(0u64)) { is Ok -> true; is Err -> false }
+  val eScoresOk = when (eRow.getI64Array(1u64)) { is Ok -> true; is Err -> false }
+  val eNumsOk = when (eRow.getI32Array(2u64)) { is Ok -> true; is Err -> false }
+  if (!eTagsOk || !eScoresOk || !eNumsOk || !eRow.isNull(3u64)) {
+    v2Client.close(net)
+    return fail(out, "empty-array row decode mismatch")
+  }
+
+  val nullArrRes = pgQuery("SELECT ARRAY['x', NULL, 'NULL']::TEXT[] AS arr").fetchOne(v2Client, net)
+  val nullArrOk = when (nullArrRes) {
+    is Ok -> {
+      val r = nullArrRes.value.getStrOptArrayByName("arr")
+      when (r) {
+        is Ok -> {
+          val a = r.value.share()
+          val e0 = a[0u64].share()
+          val e1 = a[1u64].share()
+          val e2 = a[2u64].share()
+          a.len == 3u64 && e0 != null && e0 == "x" && e1 == null && e2 != null && e2 == "NULL"
+        }
+        is Err -> false
+      }
+    }
+    is Err -> false
+  }
+  if (!nullArrOk) {
+    v2Client.close(net)
+    return fail(out, "nullable TEXT[] decode mismatch")
+  }
+  pass(out, "pgQuery().bind*() + TEXT[]/BIGINT[]/INT[] live PostgreSQL roundtrips")
+
+  // 11. Prepared statement fluent runner: stmt.bind().bindI32(...).fetchOne / fetchOpt / fetchAll
+  val v2PrepRes = v2Client.prepare(net, "SELECT label, tags FROM clever_pg_v2_items WHERE id = \$1")
+  val v2Stmt = when (v2PrepRes) {
+    is Ok -> v2PrepRes.value.share()
+    is Err -> { v2Client.close(net); return fail(out, "v2 prepare failed: ${v2PrepRes.error.format()}") }
+  }
+  val bOneRes = v2Stmt.bind().bindI32(1i32).fetchOne(v2Client, net)
+  val bOneOk = when (bOneRes) {
+    is Ok -> {
+      val l = bOneRes.value.getStrByName("label")
+      when (l) { is Ok -> l.value == "ArrayRow"; is Err -> false }
+    }
+    is Err -> false
+  }
+  val bOptRes = v2Stmt.bind().bindI32(999i32).fetchOpt(v2Client, net)
+  val bOptOk = when (bOptRes) {
+    is Ok -> { val v = bOptRes.value.share(); v == null }
+    is Err -> false
+  }
+  val bAllRes = v2Stmt.bind().bindI32(2i32).fetchAll(v2Client, net)
+  val bAllOk = when (bAllRes) {
+    is Ok -> bAllRes.value.len == 1u64
+    is Err -> false
+  }
+  v2Client.closeStatement(net, v2Stmt)
+  if (!bOneOk || !bOptOk || !bAllOk) {
+    v2Client.close(net)
+    return fail(out, "stmt.bind() fluent runner failed")
+  }
+  pass(out, "stmt.bind().bindI32(...).fetchOne / fetchOpt / fetchAll")
+
+  v2Client.close(net)
+
+  // 12. pgPoolBuilder(url).maxSize(4).testOnAcquire(true).build() + pool.withConn(...)
+  val bPoolRes = pgPoolBuilder(url).maxSize(4u64).testOnAcquire(true).build()
+  var bPool = when (bPoolRes) {
+    is Ok -> bPoolRes.value.share()
+    is Err -> return fail(out, "pgPoolBuilder.build failed: ${bPoolRes.error.format()}")
+  }
+  val withConnRes: Result<I32, PgError> = bPool.withConn(net, rng, { conn, n ->
+    val r = pgQuery("SELECT id + \$1 AS sum_id FROM clever_pg_v2_items WHERE id = \$2")
+      .bindI32(100i32)
+      .bindI32(1i32)
+      .fetchOne(conn, n)
+    when (r) {
+      is Ok -> {
+        val v = r.value.getI32ByName("sum_id")
+        when (v) {
+          is Ok -> Ok(v.value)
+          is Err -> Err(pgErr(PgErrorKind.Codec, v.error.share()))
+        }
+      }
+      is Err -> Err(r.error.share())
+    }
+  })
+  val withConnOk = when (withConnRes) {
+    is Ok -> withConnRes.value == 101i32
+    is Err -> false
+  }
+  val poolCountsOk = bPool.idleCount() == 1u64 && bPool.activeCount() == 0u64
+  bPool.closeAll(net)
+  if (!withConnOk || !poolCountsOk) {
+    return fail(out, "pgPoolBuilder / pool.withConn failed")
+  }
+  pass(out, "pgPoolBuilder().maxSize(4).testOnAcquire(true).build() + pool.withConn()")
+
   out.write(b"ALL POSTGRESQL INTEGRATION TESTS PASSED!\n")
   0u64
 }
@@ -269,6 +519,10 @@ fun main(io: Io): U64 {
   var net = io.net
   var rng = io.rng
   var out = io.out
-  val url = "postgres://pgtest:s3cr3t_scram!@127.0.0.1:55432/pgtestdb?sslmode=disable"
+  val url = if (io.args.len() > 0u64) {
+    String.fromUtf8(io.args.bytes(0u64)) ?: "postgres://pgtest:s3cr3t_scram!@127.0.0.1:55433/pgtestdb?sslmode=disable"
+  } else {
+    "postgres://pgtest:s3cr3t_scram!@127.0.0.1:55433/pgtestdb?sslmode=disable"
+  }
   runSuite(net, rng, out, url)
 }

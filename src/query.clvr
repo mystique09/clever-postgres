@@ -1,0 +1,165 @@
+package clever_postgres
+
+// Fluent query & prepared-statement builders (`PgQuery` & `PgBoundStatement`).
+// Eliminates manual `Buf<PgValue>` boilerplate with chainable value-returning binders.
+
+data PgQuery(
+  val sql: String,
+  val params: Buf<PgValue>
+)
+
+// Create a new fluent parameterized query builder.
+// Remember to escape `$` in CleverLang strings: `pgQuery("SELECT * FROM users WHERE id = \$1")`
+fun pgQuery(sql: String): PgQuery = PgQuery(sql, Buf<PgValue>())
+
+fun PgQuery.paramCount(&this): U64 = this.params.len
+
+fun PgQuery.bind(this, v: PgValue): PgQuery {
+  var ps = this.params.share()
+  ps.push(v)
+  PgQuery(this.sql.share(), ps)
+}
+
+fun PgQuery.bindNull(this): PgQuery = this.bind(PgValue.Null)
+fun PgQuery.bindBool(this, v: Bool): PgQuery = this.bind(PgValue.Bool(v))
+fun PgQuery.bindI16(this, v: I16): PgQuery = this.bind(PgValue.Int2(v))
+fun PgQuery.bindI32(this, v: I32): PgQuery = this.bind(PgValue.Int4(v))
+fun PgQuery.bindI64(this, v: I64): PgQuery = this.bind(PgValue.Int8(v))
+fun PgQuery.bindF32(this, v: F32): PgQuery = this.bind(PgValue.Float4(v))
+fun PgQuery.bindF64(this, v: F64): PgQuery = this.bind(PgValue.Float8(v))
+fun PgQuery.bindStr(this, v: String): PgQuery = this.bind(PgValue.Text(v))
+fun PgQuery.bindBytes(this, v: Bytes): PgQuery = this.bind(PgValue.Bytea(v))
+fun PgQuery.bindJson(this, v: String): PgQuery = this.bind(PgValue.Json(v))
+fun PgQuery.bindJsonb(this, v: String): PgQuery = this.bind(PgValue.Jsonb(v))
+fun PgQuery.bindUuid(this, v: String): PgQuery = this.bind(PgValue.Uuid(v))
+fun PgQuery.bindTimestamp(this, v: String): PgQuery = this.bind(PgValue.Timestamp(v))
+fun PgQuery.bindTimestamptz(this, v: String): PgQuery = this.bind(PgValue.Timestamptz(v))
+
+fun PgQuery.bindOptStr(this, v: String?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindStr(v) }
+
+fun PgQuery.bindOptI32(this, v: I32?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindI32(v) }
+
+fun PgQuery.bindOptI64(this, v: I64?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindI64(v) }
+
+fun PgQuery.bindOptBool(this, v: Bool?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindBool(v) }
+
+fun PgQuery.bindOptF64(this, v: F64?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindF64(v) }
+
+fun PgQuery.bindOptBytes(this, v: Bytes?): PgQuery =
+  if (v == null) { this.bindNull() } else { this.bindBytes(v) }
+
+fun PgQuery.bindStrArray(this, v: &Buf<String>): PgQuery =
+  this.bind(pgTextArrayVal(v))
+
+fun PgQuery.bindI64Array(this, v: &Buf<I64>): PgQuery =
+  this.bind(pgI64ArrayVal(v))
+
+fun PgQuery.bindI32Array(this, v: &Buf<I32>): PgQuery =
+  this.bind(pgI32ArrayVal(v))
+
+// ---- PgQuery terminal execution methods ---------------------------------------------------
+
+fun PgQuery.fetchAll(&this, client: &mut PgClient, net: &mut Net): Result<Buf<PgRow>, PgError> =
+  client.query(net, this.sql, this.params)
+
+fun PgQuery.fetchOne(&this, client: &mut PgClient, net: &mut Net): Result<PgRow, PgError> =
+  client.queryOne(net, this.sql, this.params)
+
+fun PgQuery.fetchOpt(&this, client: &mut PgClient, net: &mut Net): Result<PgRow?, PgError> =
+  client.queryOpt(net, this.sql, this.params)
+
+fun PgQuery.execute(&this, client: &mut PgClient, net: &mut Net): Result<U64, PgError> =
+  client.execute(net, this.sql, this.params)
+
+fun PgQuery.queryExtended(&this, client: &mut PgClient, net: &mut Net): Result<PgQueryResult, PgError> =
+  client.queryExtended(net, this.sql, this.params)
+
+// ---- Fluent Prepared Statement Runner (PgBoundStatement) ----------------------------------
+
+data PgBoundStatement(
+  val stmt: PgStatement,
+  val params: Buf<PgValue>
+)
+
+// Start binding parameters to a prepared `PgStatement`:
+//   stmt.bind().bindI32(1i32).fetchOne(client, net)
+fun PgStatement.bind(&this): PgBoundStatement =
+  PgBoundStatement(
+    PgStatement(this.name.share(), this.paramOids.share(), this.columns.share()),
+    Buf<PgValue>()
+  )
+
+fun PgBoundStatement.paramCount(&this): U64 = this.params.len
+
+fun PgBoundStatement.bind(this, v: PgValue): PgBoundStatement {
+  var ps = this.params.share()
+  ps.push(v)
+  PgBoundStatement(
+    PgStatement(this.stmt.name.share(), this.stmt.paramOids.share(), this.stmt.columns.share()),
+    ps
+  )
+}
+
+fun PgBoundStatement.bindNull(this): PgBoundStatement = this.bind(PgValue.Null)
+fun PgBoundStatement.bindBool(this, v: Bool): PgBoundStatement = this.bind(PgValue.Bool(v))
+fun PgBoundStatement.bindI16(this, v: I16): PgBoundStatement = this.bind(PgValue.Int2(v))
+fun PgBoundStatement.bindI32(this, v: I32): PgBoundStatement = this.bind(PgValue.Int4(v))
+fun PgBoundStatement.bindI64(this, v: I64): PgBoundStatement = this.bind(PgValue.Int8(v))
+fun PgBoundStatement.bindF32(this, v: F32): PgBoundStatement = this.bind(PgValue.Float4(v))
+fun PgBoundStatement.bindF64(this, v: F64): PgBoundStatement = this.bind(PgValue.Float8(v))
+fun PgBoundStatement.bindStr(this, v: String): PgBoundStatement = this.bind(PgValue.Text(v))
+fun PgBoundStatement.bindBytes(this, v: Bytes): PgBoundStatement = this.bind(PgValue.Bytea(v))
+fun PgBoundStatement.bindJson(this, v: String): PgBoundStatement = this.bind(PgValue.Json(v))
+fun PgBoundStatement.bindJsonb(this, v: String): PgBoundStatement = this.bind(PgValue.Jsonb(v))
+fun PgBoundStatement.bindUuid(this, v: String): PgBoundStatement = this.bind(PgValue.Uuid(v))
+fun PgBoundStatement.bindTimestamp(this, v: String): PgBoundStatement = this.bind(PgValue.Timestamp(v))
+fun PgBoundStatement.bindTimestamptz(this, v: String): PgBoundStatement = this.bind(PgValue.Timestamptz(v))
+
+fun PgBoundStatement.bindOptStr(this, v: String?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindStr(v) }
+
+fun PgBoundStatement.bindOptI32(this, v: I32?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindI32(v) }
+
+fun PgBoundStatement.bindOptI64(this, v: I64?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindI64(v) }
+
+fun PgBoundStatement.bindOptBool(this, v: Bool?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindBool(v) }
+
+fun PgBoundStatement.bindOptF64(this, v: F64?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindF64(v) }
+
+fun PgBoundStatement.bindOptBytes(this, v: Bytes?): PgBoundStatement =
+  if (v == null) { this.bindNull() } else { this.bindBytes(v) }
+
+fun PgBoundStatement.bindStrArray(this, v: &Buf<String>): PgBoundStatement =
+  this.bind(pgTextArrayVal(v))
+
+fun PgBoundStatement.bindI64Array(this, v: &Buf<I64>): PgBoundStatement =
+  this.bind(pgI64ArrayVal(v))
+
+fun PgBoundStatement.bindI32Array(this, v: &Buf<I32>): PgBoundStatement =
+  this.bind(pgI32ArrayVal(v))
+
+// ---- PgBoundStatement terminal execution methods ------------------------------------------
+
+fun PgBoundStatement.fetchAll(&this, client: &mut PgClient, net: &mut Net): Result<Buf<PgRow>, PgError> =
+  client.queryPrepared(net, this.stmt, this.params)
+
+fun PgBoundStatement.fetchOne(&this, client: &mut PgClient, net: &mut Net): Result<PgRow, PgError> =
+  client.queryPreparedOne(net, this.stmt, this.params)
+
+fun PgBoundStatement.fetchOpt(&this, client: &mut PgClient, net: &mut Net): Result<PgRow?, PgError> =
+  client.queryPreparedOpt(net, this.stmt, this.params)
+
+fun PgBoundStatement.execute(&this, client: &mut PgClient, net: &mut Net): Result<U64, PgError> =
+  client.executePrepared(net, this.stmt, this.params)
+
+fun PgBoundStatement.run(&this, client: &mut PgClient, net: &mut Net): Result<PgQueryResult, PgError> =
+  client.runPrepared(net, this.stmt, this.params)

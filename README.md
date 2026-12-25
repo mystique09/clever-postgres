@@ -1,28 +1,32 @@
 # clever-postgres
 
-A pure-CleverLang PostgreSQL wire-protocol v3.0 client library (`tokio-postgres` equivalent) with **`0 unsafe`**, **`0 extern`**, and zero third-party I/O capabilities (`caps = []` on all dependencies).
+A pure-CleverLang PostgreSQL wire-protocol v3.0 client library (`tokio-postgres` / `sqlx` ergonomics) with **`0 unsafe`**, **`0 extern`**, and zero third-party I/O capabilities (`caps = []` on all dependencies).
 
 ## Features
 
-- **Wire Protocol v3.0 (`src/wire.clvr`)**: Complete frontend message encoders (`SSLRequest`, `CancelRequest`, `StartupMessage`, `PasswordMessage`, `SASLInitialResponse`, `SASLResponse`, `Query`, `Parse`, `Bind`, `Describe`, `Execute`, `Sync`, `Flush`, `Close`, `Terminate`) and streaming backend frame decoder with full SQLSTATE `ErrorResponse` field extraction.
-- **Authentication (`src/scram.clvr`)**:
-  - **SCRAM-SHA-256** (RFC 5802 / RFC 7677) with PBKDF2-HMAC-SHA-256 and constant-time `ServerSignature` verification
-  - **MD5** (`md5` + RFC 1321) fallback for legacy servers
-  - **Cleartext** & **Trust** authentication
-- **Transport (`src/transport.clvr`)**: Plain TCP over CleverLang's `Net` capability plus in-place **TLS 1.3** upgrade after PostgreSQL `SSLRequest` (`'S'` reply) powered by `tls13` (`caps = []`).
-- **Connection URLs (`src/config.clvr`)**: Libpq-compatible `postgres://` and `postgresql://` parser with IPv6 (`[::1]`), percent-decoding, `sslmode=disable|prefer|require`, `application_name`, and timeouts.
-- **Type System & Decoders (`src/types.clvr`)**: Built-in PostgreSQL OIDs, `PgValue` codecs (`Null`, `Bool`, `Int2`, `Int4`, `Int8`, `Float4`, `Float8`, `Text`, `Bytea` `\x...` hex, `Json`, `Jsonb`, `Uuid`, `Timestamp`, `Timestamptz`, `Raw`), and typed `PgRow` getters by column index and name.
-- **Client API (`src/client.clvr`)**:
-  - `pgConnect`, `pgConnectUrl`, `pgConnectAt`
-  - `simpleQuery`, `batchExecute`
-  - Single-round-trip pipelined extended queries: `query`, `queryOne`, `queryOpt`, `execute`
-  - Named prepared statements: `prepare`, `queryPrepared`, `executePrepared`, `closeStatement`
-  - Transactions & savepoints: `begin`, `beginIsolation`, `commit`, `rollback`, `savepoint`, `releaseSavepoint`, `rollbackToSavepoint`
-  - Out-of-band query cancellation (`cancel`), `ping`, automatic post-error `ReadyForQuery` synchronization, and graceful `close`.
-- **Connection Pool (`src/pool.clvr`)**: `PgPool` with `maxSize`, LIFO warm connection reuse, optional `testOnAcquire` health checks, automatic rollback of dirty transactions on `release`, and broken-socket eviction.
-- **Specification Laws (`src/laws.clvr`)**: Property-based and RFC test vector laws (big-endian roundtrips, wire framing, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 7677 SCRAM-SHA-256, URL parsing, `bytea` hex & integer/bool codecs, `PgRow` getters).
+- **Fluent Query & Prepared Statement Builders (`src/query.clvr`)**:
+  - Zero-boilerplate `pgQuery(sql).bindI32(...).bindStr(...).bindOptStr(...).bindStrArray(...).fetchOne(client, net)`
+  - Full chainable binders: `bind`, `bindNull`, `bindBool`, `bindI16`, `bindI32`, `bindI64`, `bindF32`, `bindF64`, `bindStr`, `bindOptStr`, `bindOptI32`, `bindOptI64`, `bindOptBool`, `bindOptF64`, `bindOptBytes`, `bindBytes`, `bindJson`, `bindJsonb`, `bindUuid`, `bindTimestamp`, `bindTimestamptz`, `bindStrArray`, `bindI64Array`, `bindI32Array`
+  - Terminal runners: `.fetchAll(client, net)`, `.fetchOne(client, net)`, `.fetchOpt(client, net)`, `.execute(client, net)`
+  - Fluent prepared statement runner via `PgBoundStatement`: `stmt.bind().bindI32(1i32).fetchOne(client, net)`
+- **Ergonomic Client & Pool Builders (`src/config.clvr`, `src/pool.clvr`)**:
+  - `pgConfig().host(...).port(...).user(...).password(...).database(...).sslMode(...).applicationName(...).connect(net, rng)` and `.buildPool(maxSize)`
+  - `pgPoolBuilder(url).maxSize(16u64).testOnAcquire(true).build()` and scoped `pool.withConn(net, rng, { conn, n -> ... })` with automatic release & dirty-transaction rollback
+  - Libpq-compatible `postgres://` and `postgresql://` URL parser with IPv6 (`[::1]`), percent-decoding, and `sslmode=disable|prefer|require`
+- **PostgreSQL 1D Array Codecs & Type System (`src/types.clvr`)**:
+  - Built-in scalar & 1D array OIDs (`OID_BOOL_ARR`, `OID_INT2_ARR`, `OID_INT4_ARR`, `OID_TEXT_ARR`, `OID_INT8_ARR`, `OID_FLOAT4_ARR`, `OID_FLOAT8_ARR`, `OID_UUID_ARR`)
+  - Pure PostgreSQL `{...}` array text encoders/decoders (`encodePgTextArray`, `encodePgOptTextArray`, `decodePgTextArray`, `encodePgI64Array`, `decodePgI64Array`, `encodePgI32Array`, `decodePgI32Array`) with full quoting/escaping (`"`, `\`, commas, braces, whitespace, `NULL`)
+  - Typed `PgRow` getters by index & name including `getStrArray`, `getStrOptArray`, `getI64Array`, `getI32Array` and `*ByName` variants
+- **`suspend` Async Client (`src/async_client.clvr`)**:
+  - Non-blocking `suspend` helpers over CleverLang's M:N reactor (`Net.connectAsync`, `Net.recvAsync`, `Net.sendAllAsync`): `pgStreamOpenAsync`, `PgStream.writeAllAsync`, `PgStream.readMsgAsync`, `pgConnectAsync`, `pgConnectUrlAsync`, `PgClientBuilder.connectAsync`, `PgClient.queryAsync` / `queryOneAsync` / `queryOptAsync` / `executeAsync` / `pingAsync` / `closeAsync`, and `PgQuery.fetchAllAsync` / `fetchOneAsync` / `fetchOptAsync` / `executeAsync`
+- **Wire Protocol v3.0, Auth & TLS 1.3 (`src/wire.clvr`, `src/scram.clvr`, `src/transport.clvr`)**:
+  - Complete frontend encoders & streaming backend decoder with full SQLSTATE `ErrorResponse` extraction
+  - **SCRAM-SHA-256** (RFC 5802 / RFC 7677) with constant-time `ServerSignature` verification, **MD5** (RFC 1321), Cleartext, and Trust auth
+  - Plain TCP plus in-place **TLS 1.3** upgrade after PostgreSQL `SSLRequest` powered by `tls13` (`caps = []`)
+  - Transactions, savepoints, out-of-band `cancel`, `ping`, and automatic post-error `ReadyForQuery` recovery
+- **Specification Laws (`src/laws.clvr`)**: Property-based and RFC test vector laws covering wire framing, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 7677 SCRAM-SHA-256, URL parsing, `bytea` & scalar codecs, 1D array roundtrips (quotes, backslashes, commas, spaces, empty arrays, NULLs), `PgQuery` / `PgBoundStatement`, and `PgClientBuilder` / `PgPoolBuilder`.
 
-## Quickstart
+## Quickstart (v0.2 Fluent API)
 
 > **Note:** In CleverLang string literals, `$` begins string interpolation, so write PostgreSQL placeholders as `\$1`, `\$2`, etc.
 
@@ -30,53 +34,103 @@ A pure-CleverLang PostgreSQL wire-protocol v3.0 client library (`tokio-postgres`
 import clever_postgres.*
 
 fun run(net: &mut Net, rng: &mut Rng): Result<Bool, PgError> {
-  var client = pgConnectUrl(
-    net,
-    rng,
-    "postgres://postgres:secret@127.0.0.1:5432/mydb?sslmode=disable"
-  )?
+  // 1. Connect fluently with pgConfig() (or pgConnectUrl)
+  var client = pgConfig()
+    .host("127.0.0.1")
+    .port(5432u64)
+    .user("postgres")
+    .password("secret")
+    .database("mydb")
+    .sslMode(SslMode.Disable)
+    .applicationName("my_service")
+    .connect(net, rng)?
 
   client.batchExecute(
     net,
-    "CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, name TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY, name TEXT NOT NULL, tags TEXT[] NOT NULL, bio TEXT)"
   )?
 
-  var params = Buf<PgValue>()
-  params.push(PgValue.Int4(1i32))
-  params.push(PgValue.Text("Ada"))
-  client.execute(net, "INSERT INTO users (id, name) VALUES (\$1, \$2)", params)?
+  // 2. Chainable PgQuery binders (no manual Buf<PgValue>!)
+  var tags = Buf<String>()
+  tags.push("admin")
+  tags.push("a,b")
+  val bio: String? = null
 
-  var q = Buf<PgValue>()
-  q.push(PgValue.Int4(1i32))
-  val row = client.queryOne(net, "SELECT id, name FROM users WHERE id = \$1", q)?
+  pgQuery("INSERT INTO users (id, name, tags, bio) VALUES (\$1, \$2, \$3, \$4)")
+    .bindI32(1i32)
+    .bindStr("Ada")
+    .bindStrArray(tags)
+    .bindOptStr(bio)
+    .execute(client, net)?
+
+  val row = pgQuery("SELECT id, name, tags FROM users WHERE id = \$1")
+    .bindI32(1i32)
+    .fetchOne(client, net)?
   val name = row.getStrByName("name")
+  val gotTags = row.getStrArrayByName("tags")
+
+  // 3. Fluent prepared statements
+  val stmt = client.prepare(net, "SELECT name FROM users WHERE id = \$1")?
+  val hit = stmt.bind().bindI32(1i32).fetchOpt(client, net)?
+  client.closeStatement(net, stmt)?
 
   client.close(net)
   Ok(true)
 }
 ```
 
-### Connection Pooling
+### Connection Pooling (`PgPoolBuilder` + `withConn`)
 
 ```clever
-var pool = pgPoolFromUrl("postgres://postgres:secret@127.0.0.1:5432/mydb?sslmode=disable", 16u64)?
-var conn = pool.acquire(net, rng)?
-val ok = conn.ping(net)?
-pool.release(net, conn)
+var pool = pgPoolBuilder("postgres://postgres:secret@127.0.0.1:5432/mydb?sslmode=disable")
+  .maxSize(16u64)
+  .testOnAcquire(true)
+  .build()?
+
+val countRes: Result<I64, PgError> = pool.withConn(net, rng, { conn, n ->
+  val r = pgQuery("SELECT COUNT(*) FROM users").fetchOne(conn, n)
+  when (r) {
+    is Ok -> {
+      val c = r.value.getI64(0u64)
+      when (c) {
+        is Ok -> Ok(c.value)
+        is Err -> Err(pgErr(PgErrorKind.Codec, c.error.share()))
+      }
+    }
+    is Err -> Err(r.error.share())
+  }
+})
+val totalUsers = countRes?
+
 pool.closeAll(net)
+```
+
+### Async Coroutines (`suspend`)
+
+```clever
+suspend fun fetchUserAsync(net: &mut Net, rng: &mut Rng, url: &String, id: I32): Result<PgRow, PgError> {
+  var client = pgConnectUrlAsync(net, rng, url)?
+  val row = pgQuery("SELECT id, name FROM users WHERE id = \$1")
+    .bindI32(id)
+    .fetchOneAsync(client, net)?
+  client.closeAsync(net)
+  Ok(row)
+}
 ```
 
 ## Layout
 
 | File | Responsibility |
 | --- | --- |
-| `src/config.clvr` | `PgConfig`, `SslMode`, libpq `parseUrl` |
+| `src/config.clvr` | `PgConfig`, `PgClientBuilder`, `pgConfig()`, `SslMode`, libpq `parseUrl` |
 | `src/wire.clvr` | PostgreSQL v3.0 encoders & streaming frame decoder |
 | `src/scram.clvr` | HMAC-SHA-256, PBKDF2-HMAC-SHA-256, SCRAM-SHA-256, MD5 |
-| `src/types.clvr` | OIDs, `PgValue`, `PgCell`, bytea hex, typed `PgRow` getters |
+| `src/types.clvr` | Scalar & 1D array OIDs, `PgValue`, 1D array codecs, bytea hex, typed `PgRow` getters |
 | `src/transport.clvr` | `PgStream` (plain TCP + `SSLRequest` TLS 1.3 upgrade) |
 | `src/client.clvr` | `PgClient`, `PgError`, `PgStatement`, transactions, savepoints |
-| `src/pool.clvr` | `PgPool` connection pool |
+| `src/query.clvr` | Fluent `PgQuery` & `PgBoundStatement` builders |
+| `src/pool.clvr` | `PgPool`, `PgPoolBuilder`, `pgPoolBuilder()`, `PgPool.withConn` |
+| `src/async_client.clvr` | `suspend` async stream, client, and `PgQuery` helpers over `Net.*Async` |
 | `src/laws.clvr` | Property-based & RFC vector laws |
 | `examples/integration_test.clvr` | End-to-end integration test suite against live PostgreSQL |
 
@@ -84,11 +138,11 @@ pool.closeAll(net)
 
 ```bash
 # Type-check and effect-check the library
-clever check src/pool.clvr
+clever check src/async_client.clvr
 clever check examples/integration_test.clvr
 
 # Run property-based & protocol laws
-clever test src/laws.clvr --n 200
+clever test src/laws.clvr --n 100
 
 # Verify the 4096-iteration RFC 7677 SCRAM-SHA-256 vector in compiled C
 clever run src/laws.clvr verifyRfc7677ScramVector --target c

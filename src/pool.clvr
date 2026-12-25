@@ -139,3 +139,64 @@ fun PgPool.closeAll(&mut this, net: &mut Net) {
     }
   }
 }
+
+// Acquire a connection from the pool, run `body`, and always release the connection back
+// (rolling back dirty transactions or discarding broken sockets automatically).
+fun <T> PgPool.withConn(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  body: (&mut PgClient, &mut Net) -> Result<T, PgError>
+): Result<T, PgError> {
+  var conn = this.acquire(net, rng)?
+  val res = body(conn, net)
+  this.release(net, conn)
+  res
+}
+
+// ---- Fluent PgPoolBuilder -----------------------------------------------------------------
+
+data PgPoolBuilder(
+  val cfg: PgConfig,
+  val cfgErr: String,
+  val maxPoolSize: U64,
+  val testAcquire: Bool
+)
+
+// Create a fluent pool builder from a PostgreSQL connection URL:
+//   pgPoolBuilder(url).maxSize(16u64).testOnAcquire(true).build()
+fun pgPoolBuilder(url: &String): PgPoolBuilder {
+  val parsed = parseUrl(url)
+  when (parsed) {
+    is Ok -> PgPoolBuilder(parsed.value.clone(), "", 16u64, false)
+    is Err -> PgPoolBuilder(defaultPgConfig(), parsed.error.share(), 16u64, false)
+  }
+}
+
+fun pgPoolBuilderFromConfig(cfg: &PgConfig): PgPoolBuilder =
+  PgPoolBuilder(cfg.clone(), "", 16u64, false)
+
+fun PgPoolBuilder.maxSize(this, size: U64): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone(), this.cfgErr.share(), if (size == 0u64) { 1u64 } else { size }, this.testAcquire)
+
+fun PgPoolBuilder.testOnAcquire(this, test: Bool): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone(), this.cfgErr.share(), this.maxPoolSize, test)
+
+fun PgPoolBuilder.sslMode(this, mode: SslMode): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone().withSslMode(mode), this.cfgErr.share(), this.maxPoolSize, this.testAcquire)
+
+fun PgPoolBuilder.applicationName(this, name: String): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone().withApplicationName(name), this.cfgErr.share(), this.maxPoolSize, this.testAcquire)
+
+fun PgPoolBuilder.connectTimeoutMs(this, ms: U64): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone().withConnectTimeoutMs(ms), this.cfgErr.share(), this.maxPoolSize, this.testAcquire)
+
+fun PgPoolBuilder.queryTimeoutMs(this, ms: U64): PgPoolBuilder =
+  PgPoolBuilder(this.cfg.clone().withQueryTimeoutMs(ms), this.cfgErr.share(), this.maxPoolSize, this.testAcquire)
+
+fun PgPoolBuilder.build(&this): Result<PgPool, PgError> {
+  if (this.cfgErr.utf8.len > 0u64) {
+    return Err(pgErr(PgErrorKind.Config, this.cfgErr.share()))
+  }
+  Ok(pgPoolNew(PgPoolConfig(this.cfg.clone(), this.maxPoolSize, this.testAcquire)))
+}
