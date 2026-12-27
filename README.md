@@ -1,5 +1,8 @@
 # clever-postgres
 
+> [!WARNING]
+> **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang PostgreSQL v3 wire client, SCRAM-SHA-256 auth, and TLS 1.3 upgrade stack that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
+
 A pure-CleverLang PostgreSQL wire-protocol v3.0 client library (`tokio-postgres` / `sqlx` ergonomics) with **`0 unsafe`**, **`0 extern`**, and zero third-party I/O capabilities (`caps = []` on all dependencies).
 
 ## Features
