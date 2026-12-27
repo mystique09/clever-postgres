@@ -515,7 +515,7 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   0u64
 }
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var out = io.out
@@ -524,5 +524,5 @@ fun main(io: Io): U64 {
   } else {
     "postgres://pgtest:s3cr3t_scram!@127.0.0.1:55433/pgtestdb?sslmode=disable"
   }
-  runSuite(net, rng, out, url)
+  runSuite(net, rng, out, url).truncU8()
 }
