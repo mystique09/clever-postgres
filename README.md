@@ -1,4 +1,4 @@
-# clever-postgres
+# clever-postgres (`v0.2.0`)
 
 > [!WARNING]
 > **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang PostgreSQL v3 wire client, SCRAM-SHA-256 auth, and TLS 1.3 upgrade stack that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
@@ -27,7 +27,7 @@ A pure-CleverLang PostgreSQL wire-protocol v3.0 client library (`tokio-postgres`
   - **SCRAM-SHA-256** (RFC 5802 / RFC 7677) with constant-time `ServerSignature` verification, **MD5** (RFC 1321), Cleartext, and Trust auth
   - Plain TCP plus in-place **TLS 1.3** upgrade after PostgreSQL `SSLRequest` powered by `tls13` (`caps = []`)
   - Transactions, savepoints, out-of-band `cancel`, `ping`, and automatic post-error `ReadyForQuery` recovery
-- **Specification Laws (`src/laws.clvr`)**: Property-based and RFC test vector laws covering wire framing, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 7677 SCRAM-SHA-256, URL parsing, `bytea` & scalar codecs, 1D array roundtrips (quotes, backslashes, commas, spaces, empty arrays, NULLs), `PgQuery` / `PgBoundStatement`, and `PgClientBuilder` / `PgPoolBuilder`.
+- **Specification Laws (`src/laws.clvr`)**: 42 custom property-based & RFC test vector laws (`184` total with prelude/std: `172` ok, `0` failed) covering wire framing, RFC 4231 HMAC-SHA-256, RFC 1321 MD5, RFC 7677 SCRAM-SHA-256, URL parsing, `bytea` & scalar codecs, 1D array roundtrips (quotes, backslashes, commas, spaces, empty arrays, NULLs), `PgQuery` / `PgBoundStatement`, and `PgClientBuilder` / `PgPoolBuilder`.
 
 ## Quickstart (v0.2 Fluent API)
 
@@ -125,6 +125,7 @@ suspend fun fetchUserAsync(net: &mut Net, rng: &mut Rng, url: &String, id: I32):
 
 | File | Responsibility |
 | --- | --- |
+| `src/clever_postgres.clvr` | Root package header & module overview |
 | `src/config.clvr` | `PgConfig`, `PgClientBuilder`, `pgConfig()`, `SslMode`, libpq `parseUrl` |
 | `src/wire.clvr` | PostgreSQL v3.0 encoders & streaming frame decoder |
 | `src/scram.clvr` | HMAC-SHA-256, PBKDF2-HMAC-SHA-256, SCRAM-SHA-256, MD5 |
@@ -140,6 +141,9 @@ suspend fun fetchUserAsync(net: &mut Net, rng: &mut Rng, url: &String, id: I32):
 ## Checking & Testing
 
 ```bash
+# Lock store dependencies
+clever lock --accept
+
 # Type-check and effect-check the library
 clever check src/async_client.clvr
 clever check examples/integration_test.clvr
@@ -154,4 +158,8 @@ clever run src/laws.clvr verifyRfc7677ScramVector --target c
 clever c examples/integration_test.clvr --exe --via-c -o pg_itest
 ```
 
-> **Windows note:** Set `CLEVER_CACHE` (e.g. `$env:CLEVER_CACHE = "$env:USERPROFILE\.clever"`) when invoking `clever` on Windows. CleverLang 0.4.3's bundled `runtime/clever_io.c` targets POSIX sockets (Linux/macOS); `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows, and the live integration suite (`examples/integration_test.clvr`) has been verified end-to-end against PostgreSQL 18.6 (`scram-sha-256`) using a Winsock2 host harness.
+> **Windows note:** Set `CLEVER_CACHE` (e.g. `$env:CLEVER_CACHE = "$HOME\.clever"`) when invoking `clever` on Windows. CleverLang 0.4.3's bundled `runtime/clever_io.c` targets POSIX sockets (Linux/macOS); `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows, and the live integration suite (`examples/integration_test.clvr`) has been verified end-to-end against PostgreSQL 18.6 (`scram-sha-256`) using a Winsock2 host harness.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
